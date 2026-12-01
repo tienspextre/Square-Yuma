@@ -81,14 +81,13 @@ object PulsePlanner {
         val outVocalFade = outVocalFade(op, outBeats, ot)
         val reveal = vocalReveal(out, inc, outBeats, inBeats, ot, rate, tempo)
         val fill = if (reveal.mode == VocalMode.CUE_SYNC) null else fill(op, ip, outBeats, inBeats, tempo)
-        val qa = gridQa(op, ip, outBeats, inBeats, tempo.inTempo)
+        val qa = gridQa(op, ip, outBeats, inBeats, tempo.outTempo)
         val draft = PulsePlan(
             outBeats = outBeats,
             inBeats = inBeats,
             cuePulse = ot.cuePulse,
-            inTempo = tempo.inTempo.takeIf { qa.passed },
-            outFillTempo = tempo.outFill.takeIf { qa.passed },
-            releaseEndTargetMs = tempo.releaseEndTargetMs,
+            outTempo = tempo.outTempo.takeIf { qa.passed },
+            tailEndMs = tempo.tailEndMs,
             outVocalFadeBars = outVocalFade,
             inVocal = reveal,
             fill = fill,
@@ -101,7 +100,7 @@ object PulsePlanner {
             qa = qa,
             pairId = pairId,
         )
-        val (bars, db) = loudness(draft, op, ip, tempo.inTempo)
+        val (bars, db) = loudness(draft, op, ip)
         return draft.copy(loudnessBars = bars, loudnessDb = db)
     }
 
@@ -186,35 +185,42 @@ object PulsePlanner {
         return if (oScore.isNaN() || !strong(oAfter) || gain >= CUE_MIN_GAIN_DB) best.first else original
     }
 
-    // ---- build_tempo_map / build_outgoing_fill_tempo_map ----
+    // ---- tempo map ----
 
-    class Tempo(val inTempo: TempoMap, val outFill: TempoMap, val releaseEndTargetMs: Double)
+    /** [outTempo]: outgoing track ms → incoming track ms; [tailEndMs]: incoming ms the tail ends at. */
+    class Tempo(val outTempo: TempoMap, val tailEndMs: Double)
 
     fun smoothstep(x: Double) = x.coerceIn(0.0, 1.0).let { it * it * (3 - 2 * it) }
 
+    /**
+     * The incoming song keeps its own tempo; the outgoing one bends to it. Before the lock the
+     * outgoing eases from 1.0 to the incoming's pulse over the release time, its 33 beats are
+     * pinned on the incoming's, then it holds the incoming's pulse as the fill for as long as that lasts.
+     */
     fun tempoMaps(outBeats: DoubleArray, inBeats: DoubleArray, outPulseMs: Double): Tempo {
         val n = TRANSITION_PULSES
-        // Rate the incoming leaves the lock at: its last bar's pulse against the outgoing's.
-        val matched = (inBeats[n] - inBeats[n - PULSES_PER_BAR]) / (outBeats[n] - outBeats[n - PULSES_PER_BAR])
-        val releaseMs = min(TEMPO_RELEASE_SECONDS * 1000, MAX_RELEASE_PULSES * outPulseMs)
-        val segMs = releaseMs / RELEASE_CONTROL_POINTS
-        val src = ArrayList<Double>(n + RELEASE_CONTROL_POINTS + 2).apply { addAll(inBeats.toList()) }
-        val tgt = ArrayList<Double>(src.size).apply { addAll(outBeats.toList()) }
-        val outSrc = arrayListOf(outBeats[n])
-        val outTgt = arrayListOf(outBeats[n])
-        fun rel(k: Int) = matched + (1 - matched) * smoothstep(k.toDouble() / RELEASE_CONTROL_POINTS)
-        for (k in 1..RELEASE_CONTROL_POINTS) {
-            val r = (rel(k - 1) + rel(k)) / 2
-            tgt += tgt.last() + segMs
-            src += src.last() + r * segMs
-            outTgt += outTgt.last() + segMs
-            outSrc += outSrc.last() + r / matched * segMs
+        val bar = PULSES_PER_BAR
+        // Outgoing ms per incoming ms over the first and last bar of the lock.
+        val enter = (outBeats[bar] - outBeats[0]) / (inBeats[bar] - inBeats[0])
+        val leave = (outBeats[n] - outBeats[n - bar]) / (inBeats[n] - inBeats[n - bar])
+        val rampMs = min(TEMPO_RELEASE_SECONDS * 1000, MAX_RELEASE_PULSES * outPulseMs)
+        val segMs = rampMs / RELEASE_CONTROL_POINTS
+        fun rel(k: Int) = 1 + (enter - 1) * smoothstep(k.toDouble() / RELEASE_CONTROL_POINTS)
+        val src = ArrayList<Double>()
+        val tgt = ArrayList<Double>()
+        var s = outBeats[0]
+        var t = inBeats[0]
+        for (k in RELEASE_CONTROL_POINTS downTo 1) {
+            s -= (rel(k - 1) + rel(k)) / 2 * segMs
+            t -= segMs
+            src.add(0, s)
+            tgt.add(0, t)
         }
-        val releaseEnd = tgt.last()
-        // The outgoing fill holds the incoming's pulse past the release for as long as it lasts.
-        outTgt += releaseEnd + 30_000.0
-        outSrc += outSrc.last() + 30_000.0 / matched
-        return Tempo(TempoMap(src.toDoubleArray(), tgt.toDoubleArray()), TempoMap(outSrc.toDoubleArray(), outTgt.toDoubleArray()), releaseEnd)
+        src += outBeats.toList()
+        tgt += inBeats.toList()
+        src += outBeats[n] + 30_000.0 * leave
+        tgt += inBeats[n] + 30_000.0
+        return Tempo(TempoMap(src.toDoubleArray(), tgt.toDoubleArray()), inBeats[n] + rampMs)
     }
 
     // ---- vocals ----
@@ -269,8 +275,8 @@ object PulsePlanner {
                 return VocalReveal(VocalMode.CUE_SYNC, fadeStartMs = ms - CUE_VOCAL_FADE_MS, lineStartMs = ms)
             }
         }
-        // Two-stage reveal after the tempo release.
-        val releaseEndSrc = tempo.inTempo.sourceAt(tempo.releaseEndTargetMs) / 1000
+        // Two-stage reveal after the tail.
+        val releaseEndSrc = tempo.tailEndMs / 1000
         val line = nextLineStart(iv, releaseEndSrc - 3.0, releaseEndSrc + 30.0) ?: return VocalReveal(VocalMode.NONE)
         val wait = line - releaseEndSrc
         val lead = min(max(wait, 0.1), (0.55 + 0.65 * wait).coerceIn(0.55, 1.60))
@@ -286,7 +292,7 @@ object PulsePlanner {
         val inDb = mean(ip.rmsDb.frames(inBeats.first() / 1000, inBeats.last() / 1000))
         val ratio = if (outDb.isNaN() || inDb.isNaN()) 1.0 else 10.0.pow((inDb - outDb) / 20)
         val level = (ratio * 10.0.pow(FILL_DB / 20)).coerceIn(MIN_FILL, MAX_FILL)
-        return Fill(level, tempo.outFill.sourceAt(tempo.releaseEndTargetMs))
+        return Fill(level, tempo.outTempo.sourceAt(tempo.tailEndMs))
     }
 
     // ---- drum_grid_qa / beat_alignment_qa ----
@@ -305,12 +311,12 @@ object PulsePlanner {
     fun gridQa(op: PulseFeatures, ip: PulseFeatures, outBeats: DoubleArray, inBeats: DoubleArray, map: TempoMap): GridQa {
         val outPh = phases(op.drumOnsets, outBeats, op.pulseSubdivision) { it }
         val inPh = phases(ip.drumOnsets, inBeats, ip.pulseSubdivision) { it }
-        val rel = phases(ip.drumOnsets, outBeats, 1) { map.targetAt(it) }
+        val rel = phases(ip.drumOnsets, outBeats, 1) { map.sourceAt(it) }
         val outP90 = percentile(outPh.map(::abs).toDoubleArray(), 90.0)
         val inP90 = percentile(inPh.map(::abs).toDoubleArray(), 90.0)
         val relMed = percentile(rel, 50.0)
         val rates = map.sourceMs.indices.drop(1).map {
-            (map.sourceMs[it] - map.sourceMs[it - 1]) / (map.targetMs[it] - map.targetMs[it - 1])
+            (map.targetMs[it] - map.targetMs[it - 1]) / (map.sourceMs[it] - map.sourceMs[it - 1])
         }
         val rateOk = rates.all { it in MIN_MAP_RATE..MAX_MAP_RATE }
         val reason = when {
@@ -328,7 +334,7 @@ object PulsePlanner {
     // ---- smooth_loudness_control ----
 
     /** Per-pulse correction (bars, dB) so the predicted mix stays on a line from outgoing to incoming level. */
-    fun loudness(plan: PulsePlan, op: PulseFeatures, ip: PulseFeatures, map: TempoMap): Pair<DoubleArray, DoubleArray> {
+    fun loudness(plan: PulsePlan, op: PulseFeatures, ip: PulseFeatures): Pair<DoubleArray, DoubleArray> {
         val n = TRANSITION_PULSES
         val bars = DoubleArray(n + 1) { it / PULSES_PER_BAR.toDouble() }
         val outRef = mean(op.rmsDb.frames(plan.outBeats.first() / 1000 - 8.0, plan.outBeats.first() / 1000))
@@ -366,8 +372,8 @@ object PulsePlanner {
         put("cuePulse", plan.cuePulse)
         put("outBeats", arr(plan.outBeats))
         put("inBeats", arr(plan.inBeats))
-        put("releaseEndTargetMs", plan.releaseEndTargetMs)
-        plan.inTempo?.let { put("inTempo", JSONObject().put("src", arr(it.sourceMs)).put("tgt", arr(it.targetMs))) }
+        put("tailEndMs", plan.tailEndMs)
+        plan.outTempo?.let { put("outTempo", JSONObject().put("src", arr(it.sourceMs)).put("tgt", arr(it.targetMs))) }
         put("outVocalFadeBars", JSONArray().put(plan.outVocalFadeBars.first).put(plan.outVocalFadeBars.second))
         put("inVocal", JSONObject().put("mode", plan.inVocal.mode.name).put("fadeStartMs", plan.inVocal.fadeStartMs)
             .put("lineStartMs", plan.inVocal.lineStartMs).put("lineGain", plan.inVocal.lineGain).put("tailMs", plan.inVocal.tailMs))

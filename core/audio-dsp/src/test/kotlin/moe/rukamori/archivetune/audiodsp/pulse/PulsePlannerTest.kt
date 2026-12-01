@@ -41,7 +41,7 @@ class PulsePlannerTest {
     private val outgoing = side(200.0, 120.0, { it < 168.0 }, outCues = listOf(176.0))
 
     @Test
-    fun locks32PulsesAndReleasesTempoToOne() {
+    fun onlyTheOutgoingBendsItsTempo() {
         val inc = side(240.0, 124.0, { it >= 40.0 }, inCues = listOf(16.0))
         val plan = PulsePlanner.plan(outgoing, inc, "p")!!
         assertTrue(plan.qa.reason ?: "", plan.beatmatched)
@@ -49,14 +49,18 @@ class PulsePlannerTest {
         assertEquals(16, plan.cuePulse)
         // The incoming cue beat lands on pulse cuePulse, every one of the 33 beats pinned.
         assertEquals(nearestBeatMs(inc, 16.0), plan.inBeats[plan.cuePulse], 1e-6)
-        val map = plan.inTempo!!
-        for (i in 0..32) assertEquals(plan.outBeats[i], map.targetAt(plan.inBeats[i]), 1e-6)
-        assertEquals(120.0 / 124.0, map.rateAt(plan.inBeats[10]), 1e-6)
-        // 6.48 s release ending on 1.0.
-        assertEquals(plan.outBeats.last() + 6480.0, plan.releaseEndTargetMs, 1e-6)
-        assertEquals(1.0, map.rateAt(map.sourceAt(plan.releaseEndTargetMs) + 1.0), 1e-9)
-        val lastSegment = map.rateAt(map.sourceAt(plan.releaseEndTargetMs - 100.0))
-        assertTrue("release eases into 1.0, got $lastSegment", lastSegment < 1.01)
+        val map = plan.outTempo!!
+        // Incoming beats stay where they are (its own tempo); outgoing beats are pinned onto them.
+        for (i in 0..32) assertEquals(plan.inBeats[i], map.targetAt(plan.outBeats[i]), 1e-6)
+        assertEquals(124.0 / 120.0, map.rateAt(plan.outBeats[10]), 1e-6)
+        // The outgoing eases in from 1.0 over 16 pulses (7.74 s > 6.48 s cap) before the lock.
+        val rampStart = map.sourceMs.first()
+        assertEquals(6480.0, plan.inBeats.first() - map.targetMs.first(), 1e-6)
+        assertEquals(1.0, map.rateAt(rampStart - 1.0), 1e-9)
+        assertTrue(map.rateAt(rampStart + 1.0) < 1.01)
+        // Past the lock it holds the incoming's tempo for the fill.
+        assertEquals(124.0 / 120.0, map.rateAt(plan.outBeats.last() + 5000.0), 1e-6)
+        assertEquals(plan.inBeats.last() + 6480.0, plan.tailEndMs, 1e-6)
         assertEquals(VocalMode.TWO_STAGE, plan.inVocal.mode)
         assertEquals(40_000.0, plan.inVocal.lineStartMs, 50.0) // one 50 ms frame
         assertNotNull(plan.fill)
@@ -86,7 +90,7 @@ class PulsePlannerTest {
         val inc = side(240.0, 120.0, { false }, inCues = listOf(16.0), drumShift = 0.4)
         val plan = PulsePlanner.plan(outgoing, inc, "p")!!
         assertFalse(plan.beatmatched)
-        assertNull(plan.inTempo)
+        assertNull(plan.outTempo)
         assertEquals(MixStyle.FILTER_SWEEP, plan.fallbackStyle)
         val report = PulsePlanner.report(plan, "a", "b")
         assertTrue(report.getJSONObject("qa").getString("reason").contains("incoming"))
