@@ -168,9 +168,10 @@ data class PulsePlan(
     val outBeats: DoubleArray,
     val inBeats: DoubleArray,
     val cuePulse: Int,
-    val inTempo: TempoMap?,
-    val outFillTempo: TempoMap?,
-    val releaseEndTargetMs: Double,
+    /** Outgoing track ms → incoming track ms; the incoming deck plays at its own tempo. */
+    val outTempo: TempoMap?,
+    /** Incoming track ms the tail (outgoing fill, vocal reveal) runs to. */
+    val tailEndMs: Double,
     val outVocalFadeBars: Pair<Double, Double>,
     val inVocal: VocalReveal,
     val fill: Fill?,

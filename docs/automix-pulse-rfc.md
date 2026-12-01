@@ -36,8 +36,8 @@ Bungee, and the DJ filter.
 | CUE-DETR candidates, `choose_cue` | `pulse/CuePlanner.kt` | Candidates are `mixOutCandidates`/`mixInCandidates` + phrase boundaries, snapped to `beats`. Outgoing: latest in [0.55·dur, dur−4 s]. Incoming: earliest ≤ min(0.35·dur, 75 s). |
 | `outgoing_rhythm_timing` | `CuePlanner.outgoing` | Vocal ref = P75 of per-beat vocal dB over the 32 beats before the cue, quiet = max(−42, ref−18). End = first quiet beat within +32 beats, +`POST_VOCAL_HANDOFF_PULSES` (4); start = end − 32. `cuePulse` = beat of the last sustained vocal frame, clipped to [16, 28]; 16 with no vocal. |
 | `refine_incoming_cue` | `CuePlanner.incoming` | Score = after + 0.65·min(rise, 12) over 8 beats of `rhythmDb`; strong if after ≥ P90 − 10; taken if it gains ≥ 3 dB or the original cue is weak. |
-| `build_tempo_map` | `pulse/TempoMap.kt` | 33 incoming beats pinned onto the 33 outgoing beats; release of 16 segments × 0.405 s (6.48 s), rate = matched + (1 − matched)·smoothstep, slope = mean of neighbouring rates, then 1:1. |
-| `build_outgoing_fill_tempo_map` | `TempoMap.outgoingFill` | Outgoing follows the incoming release rates ÷ tempo-match rate, so both stay on one pulse. |
+| `build_tempo_map` | `PulsePlanner.tempoMaps` | Square-Yuma inverts it: the incoming keeps its own tempo. The outgoing eases from 1.0 to the incoming's pulse over 16 segments (≤ 6.48 s) before the lock, its 33 beats are pinned onto the incoming's, then it holds that pulse as the fill. |
+| `build_outgoing_fill_tempo_map` | (same map) | The outgoing map's last segment holds the lock's last-bar rate for 30 s. |
 | `detect_vocal_handoff` | `pulse/VocalPlanner.outgoingFade` | Outgoing vocal fades only after the last sustained active frame, over 0.5 bar. |
 | `detect_next_vocal_line_start` | `VocalPlanner.nextLineStart` | 50 ms frames from release end − 3 s to + 30 s, quiet = max(−42, P75 − 15); gap ≥ 0.04 s then ≥ 0.75 s active (one dropout allowed); 25 ms high-res pass when the wait exceeds 1.5 s. |
 | `plan_incoming_vocal_reveal` | `VocalPlanner.twoStage` | lead = min(wait, clip(0.55 + 0.65·wait, 0.55, 1.60)); line gain 0.32–0.52; tail = clip(0.45 + 0.25·wait, 0.45, 0.80). |
@@ -76,8 +76,8 @@ by `tailOffset` when parsed, as before.
   `pulseSec`, `pulseSubdivision`, `pulseConfidence`, `drumOnsets`, `rmsDb`, `rhythmDb`,
   `vocalDb` (+ `vocalFromModel`), joined across head and tail.
 - `pulse/PulsePlan` — what the engine plays:
-  `outBeats[33]`, `inBeats[33]` (track ms), `cuePulse`, `inTempo`/`outFillTempo` (`TempoMap`
-  points source ms → target ms), `releaseEndTargetMs`, `outVocalFadeBars`, `inVocal`
+  `outBeats[33]`, `inBeats[33]` (track ms), `cuePulse`, `outTempo` (`TempoMap`
+  outgoing ms → incoming ms), `tailEndMs` (incoming ms), `outVocalFadeBars`, `inVocal`
   (`mode` CUE_SYNC | TWO_STAGE | NONE, `fadeStartMs`, `lineStartMs`, `lineGain`, `tailMs`, on
   the incoming track clock), `fill` (`level`, `endMs` on the outgoing clock), `loudness`
   (correction points on the bars axis), `beatmatched`, `fallbackStyle`, `qa`, `pairId`.
@@ -102,7 +102,7 @@ Per deck, Media3 chain: `Vocal(karaoke) → Bungee → EQ → DjFilter`.
 ```
 IDLE ─(both analysed, plan ready)→ PREPARED ─(out reaches outBeats[0])→ LOCK
 LOCK: 32 pulses. Progress = outgoing position mapped onto bars via outBeats (not wall clock).
-      Incoming plays inTempo; band gains/filters from MixAutomation; drift measured every
+      Outgoing plays outTempo, incoming at its own tempo; band gains/filters from MixAutomation; drift measured every
       500 ms and corrected by shifting the schedule, never via playbackParameters.
 LOCK ─(outBeats[32])→ HANDOFF: forwarding player attaches the incoming deck (UI, session,
       queue follow it).

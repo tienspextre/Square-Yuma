@@ -770,8 +770,9 @@ class YumaDualDeckPlayer private constructor(
         plan: PulsePlan, nextIndex: Int, next: MediaItem,
         outA: TrackAnalysisResult, inA: TrackAnalysisResult, pos: Long, currentId: String,
     ) {
-        val trigger = plan.outBeats.first().roundToLong()
-        val lockMs = (plan.outBeats.last() - plan.outBeats.first()).roundToLong()
+        // The outgoing starts bending to the incoming's tempo a few bars before the lock.
+        val trigger = (plan.outTempo?.sourceMs?.first() ?: plan.outBeats.first()).roundToLong()
+        val lockMs = (plan.outBeats.last() - trigger).roundToLong()
         val cueIn = plan.inBeats.first().coerceAtLeast(0.0).roundToLong()
         AutomixStateHolder.update {
             it.copy(
@@ -842,14 +843,17 @@ class YumaDualDeckPlayer private constructor(
         incoming.player.playbackParameters = userParams
         val outB = bungeeOf(outgoing)
         val inB = bungeeOf(incoming)
+        // Only the outgoing song changes tempo; the incoming plays at its own.
+        val outMap = plan.outTempo ?: return cancelCrossfade()
         inB.trim = 1f
-        inB.schedule = plan.inTempo
+        inB.schedule = null
+        outB.trim = 1f
+        outB.schedule = outMap
         outgoing.player.pauseAtEndOfMediaItems = true
         incoming.djFilter.applyStems(MixAutomation.incoming(plan, 0.0, cueIn.toDouble()))
         incoming.player.volume = incoming.baseVolume
-        val inMap = plan.inTempo ?: return cancelCrossfade()
-        val startAt = inMap.targetAt(cueIn.toDouble())
-        val pulseMs = (plan.outBeats.last() - plan.outBeats.first()) / PulsePlanner.TRANSITION_PULSES
+        val startAt = outMap.sourceAt(cueIn.toDouble())
+        val pulseMs = (plan.inBeats.last() - plan.inBeats.first()) / PulsePlanner.TRANSITION_PULSES
 
         crossfadeJob?.cancel()
         val job = scope.launch {
@@ -906,10 +910,11 @@ class YumaDualDeckPlayer private constructor(
                 // Drift: trimmed inside the stretcher, never through playbackParameters.
                 if (started && incoming.player.isPlaying && now - lastNudge >= NUDGE_EVERY_MS) {
                     lastNudge = now
-                    val err = inPos - inMap.sourceAt(outPos)
+                    // Incoming ahead: the outgoing catches up.
+                    val err = inPos - outMap.targetAt(outPos)
                     maxDrift = maxOf(maxDrift, abs(err))
-                    inB.trim = if (abs(err) < PHASE_TOLERANCE_MS || abs(err) > PHASE_GIVE_UP_MS) 1f
-                    else (1.0 - err / NUDGE_HORIZON_MS).toFloat().coerceIn(1f - MAX_NUDGE, 1f + MAX_NUDGE)
+                    outB.trim = if (abs(err) < PHASE_TOLERANCE_MS || abs(err) > PHASE_GIVE_UP_MS) 1f
+                    else (1.0 + err / NUDGE_HORIZON_MS).toFloat().coerceIn(1f - MAX_NUDGE, 1f + MAX_NUDGE)
                 }
                 if (started && outPos >= plan.outBeats.last()) break
                 delay(FRAME_MS)
@@ -917,16 +922,14 @@ class YumaDualDeckPlayer private constructor(
             if (!isActive) return@launch
 
             pulseHandoff(incoming, outgoing)
-            inB.trim = 1f
             outB.trim = 1f
-            outB.schedule = if (plan.fill != null) plan.outFillTempo else null
-            // TAIL: incoming tempo release + vocal reveal, outgoing as fill.
+            if (plan.fill == null) outB.schedule = null
+            // TAIL: vocal reveal, outgoing as fill at the incoming's tempo.
             val deadline = android.os.SystemClock.elapsedRealtime() + TAIL_MAX_MS
             while (isActive && pulseTail) {
                 val inPos = incoming.player.currentPosition.toDouble()
                 val outPos = outgoing.player.currentPosition.toDouble()
-                val target = inMap.targetAt(inPos)
-                val bars = MixAutomation.LOCK_BARS + (target - plan.outBeats.last()) / (PulsePlanner.PULSES_PER_BAR * pulseMs)
+                val bars = MixAutomation.LOCK_BARS + (inPos - plan.inBeats.last()) / (PulsePlanner.PULSES_PER_BAR * pulseMs)
                 val inMix = MixAutomation.incoming(plan, bars, inPos)
                 incoming.djFilter.applyStems(inMix)
                 val fill = plan.fill
@@ -941,7 +944,7 @@ class YumaDualDeckPlayer private constructor(
                     outgoing.player.clearMediaItems()
                 }
                 val open = inMix.low >= 0.999f && inMix.mid >= 0.999f && inMix.high >= 0.999f && inMix.vocal >= 0.999f
-                if ((target >= plan.releaseEndTargetMs && !fillOn && open) ||
+                if ((inPos >= plan.tailEndMs && !fillOn && open) ||
                     android.os.SystemClock.elapsedRealtime() > deadline
                 ) break
                 delay(FRAME_MS)
