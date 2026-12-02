@@ -563,6 +563,9 @@ class MediaBrowseTree(
         startIndex: Int,
         startPositionMs: Long,
     ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> = scope.future {
+        // "Play X" from an assistant, the car or the app's own MEDIA_PLAY_FROM_SEARCH: an item
+        // that carries only the words spoken.
+        mediaItems.singleOrNull()?.requestMetadata?.searchQuery?.let { return@future playFromSearch(it) }
         ensurePlayerFor(
             mediaItems.getOrNull(startIndex.coerceAtLeast(0))?.mediaId
                 ?: mediaItems.firstOrNull()?.mediaId,
@@ -592,6 +595,26 @@ class MediaBrowseTree(
             index,
             startPositionMs,
         )
+    }
+
+    /**
+     * The search's tracks from the top; nothing said ("play music on Square") resumes what was
+     * playing, else the recent list. Nothing found fails, so the player is left as it was.
+     */
+    private suspend fun playFromSearch(query: String): MediaSession.MediaItemsWithStartPosition {
+        if (query.isBlank()) {
+            resumption()?.let { return it }
+            val recent = tracksOf(ID_RECENT)
+            ensurePlayerFor(recent.firstOrNull()?.uri)
+            if (recent.isEmpty()) throw UnsupportedOperationException("nothing to play")
+            return MediaSession.MediaItemsWithStartPosition(recent.map { queueItem(it, ID_RECENT) }.toMutableList(), 0, 0L)
+        }
+        if (!engineReady()) throw IllegalStateException("not connected")
+        val tracks = search(query)
+        if (tracks.isEmpty()) throw NoSuchElementException("no result for $query")
+        ensurePlayerFor(tracks.first().uri)
+        val node = searchNode(query)
+        return MediaSession.MediaItemsWithStartPosition(tracks.map { queueItem(it, node) }.toMutableList(), 0, 0L)
     }
 
     override fun onAddMediaItems(
