@@ -66,6 +66,9 @@ class MainActivity : ComponentActivity() {
     private var link by mutableStateOf<LinkRequest?>(null)
     private var openedFile: CatalogTrack? = null
 
+    /** A MEDIA_PLAY_FROM_SEARCH query waiting for the controller. */
+    private var voiceSearch: String? = null
+
     /** The screen's fastest mode while the app is on screen; see the class. */
     private val touchRefreshRate = TouchRefreshRate(this)
 
@@ -265,6 +268,12 @@ class MainActivity : ComponentActivity() {
             )
             return
         }
+        // "Play X on Square" from an assistant or another app.
+        if (intent.action == android.provider.MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH) {
+            voiceSearch = intent.getStringExtra(android.app.SearchManager.QUERY).orEmpty()
+            playVoiceSearch()
+            return
+        }
         if (intent.action != android.content.Intent.ACTION_VIEW) return
         // An audio file opened from another app, as the phone's music player.
         val file = intent.data?.takeIf { it.scheme == "content" || it.scheme == "file" }
@@ -290,6 +299,22 @@ class MainActivity : ComponentActivity() {
         openPlayer++
     }
 
+    /** Hands the spoken words to the session; MediaBrowseTree.onSetMediaItems resolves them. */
+    private fun playVoiceSearch() {
+        val query = voiceSearch ?: return
+        val player = controller ?: return
+        voiceSearch = null
+        val item = androidx.media3.common.MediaItem.Builder()
+            .setRequestMetadata(
+                androidx.media3.common.MediaItem.RequestMetadata.Builder().setSearchQuery(query).build(),
+            )
+            .build()
+        player.setMediaItem(item)
+        player.prepare()
+        player.play()
+        openPlayer++
+    }
+
     private fun android.content.Intent.opensPlayer(): Boolean =
         action == dev.lelonio.square.playback.ACTION_OPEN_PLAYER ||
             getBooleanExtra(dev.lelonio.square.playback.EXTRA_OPEN_PLAYER, false)
@@ -311,6 +336,7 @@ class MainActivity : ComponentActivity() {
                 // The activity may already be stopping by the time this lands.
                 controller = runCatching { future.get() }.getOrNull()
                 playOpenedFile()
+                playVoiceSearch()
                 // The floating window's own button has to say what it does now,
                 // and the system only redraws it when the parameters are set
                 // again.

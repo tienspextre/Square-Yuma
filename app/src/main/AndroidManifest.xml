@@ -80,6 +80,11 @@
               music app (Vivo builds that list from these), and what a file
               manager offers for an audio file.
             -->
+            <!-- "Play X on Square": assistants and other apps; MainActivity.playVoiceSearch. -->
+            <intent-filter>
+                <action android:name="android.media.action.MEDIA_PLAY_FROM_SEARCH" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.MUSIC_PLAYER" />
                 <category android:name="android.intent.category.DEFAULT" />
