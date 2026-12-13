@@ -487,8 +487,15 @@ fun PlayerScreen(
     connectAvailable: Boolean = true,
     /** Whether the sound is coming out of another of the account's devices. */
     onAnotherDevice: Boolean = false,
+    /** Open onto the lyrics panel directly (used when mirrored from another phone via MotoOS). */
+    preferLyrics: Boolean = false,
 ) {
-    var panel by remember { mutableStateOf(PlayerPanel.NONE) }
+    var panel by remember { mutableStateOf(if (preferLyrics) PlayerPanel.LYRICS else PlayerPanel.NONE) }
+    LaunchedEffect(preferLyrics) {
+        if (preferLyrics && panel == PlayerPanel.NONE) {
+            panel = PlayerPanel.LYRICS
+        }
+    }
     val appContext = androidx.compose.ui.platform.LocalContext.current.applicationContext
     val miniLyrics by remember(appContext) {
         (appContext as dev.lelonio.square.SquareApplication).preferences.miniLyrics

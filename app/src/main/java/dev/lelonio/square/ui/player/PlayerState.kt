@@ -155,6 +155,44 @@ fun rememberRemotePositionMs(remote: dev.lelonio.square.data.RemotePlayback?): S
     return position
 }
 
+/**
+ * Elapsed-time-compensated playback position for tracks mirrored from another
+ * device's Square via MotoSyncBridge.
+ */
+@Composable
+fun rememberMotoPositionMs(moto: dev.lelonio.square.data.MotoRemoteState?): State<Long> {
+    val position = remember { mutableLongStateOf(0L) }
+
+    LaunchedEffect(
+        moto?.mediaId,
+        moto?.positionMs,
+        moto?.receivedElapsedMs,
+        moto?.isPlaying,
+        moto?.speed,
+        moto?.durationMs,
+    ) {
+        val current = moto ?: run {
+            position.longValue = 0L
+            return@LaunchedEffect
+        }
+        fun compute(): Long {
+            if (!current.isPlaying) return current.positionMs
+            val dt = (android.os.SystemClock.elapsedRealtime() - current.receivedElapsedMs).coerceAtLeast(0L)
+            val p = current.positionMs + (dt * current.speed).toLong()
+            return if (current.durationMs > 0L) p.coerceIn(0L, current.durationMs) else p
+        }
+        position.longValue = compute()
+        if (!current.isPlaying) return@LaunchedEffect
+
+        while (true) {
+            delay(100)
+            position.longValue = compute()
+        }
+    }
+
+    return position
+}
+
 /** How long an empty freshly connected player is given before it is believed. */
 private const val EMPTY_PLAYER_GRACE_MS = 4_000L
 

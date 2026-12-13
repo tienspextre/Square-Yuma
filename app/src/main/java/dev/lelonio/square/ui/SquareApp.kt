@@ -480,10 +480,23 @@ fun SquareApp(
     val homeShelves by viewModel.homeShelves.collectAsStateWithLifecycle()
     val homeShelvesLoading by viewModel.homeShelvesLoading.collectAsStateWithLifecycle()
     val remote = elsewhere?.takeIf { elsewhereActive }
+    val motoRemote by dev.lelonio.square.data.MotoSyncBridge.remoteState.collectAsStateWithLifecycle()
+    val activeMoto = motoRemote?.takeIf { remote == null && !local.isPlaying }
     val showConnectedDevice by (context.applicationContext as dev.lelonio.square.SquareApplication)
         .preferences.showConnectedDevice.collectAsStateWithLifecycle()
     val remoteLabel = stringResource(R.string.playing_on, remote?.deviceName.orEmpty())
-    val playback = remote?.asPlaybackState(if (showConnectedDevice) remoteLabel else "") ?: local
+    val motoLabel = stringResource(
+        R.string.playing_on,
+        activeMoto?.deviceName?.ifBlank { "Điện thoại" } ?: "",
+    )
+    val activeDeviceLabel = when {
+        remote != null && showConnectedDevice -> remoteLabel
+        activeMoto != null -> motoLabel
+        else -> null
+    }
+    val playback = remote?.asPlaybackState(if (showConnectedDevice) remoteLabel else "")
+        ?: activeMoto?.toPlaybackState(motoLabel)
+        ?: local
 
     // Commands to another device are HTTP requests, so none of them may run on
     // the main thread; the screen redraws when the cluster update comes back.
@@ -514,7 +527,12 @@ fun SquareApp(
     // recompose the whole app — lists included — several times a second.
     val localPosition = rememberPositionMs(player, local.isPlaying)
     val remotePosition = rememberRemotePositionMs(remote)
-    val positionMs = if (remote != null) remotePosition else localPosition
+    val motoPosition = dev.lelonio.square.ui.player.rememberMotoPositionMs(activeMoto)
+    val positionMs = when {
+        remote != null -> remotePosition
+        activeMoto != null -> motoPosition
+        else -> localPosition
+    }
     val queueSource = rememberQueue(player)
     val videoOn by YouTubeVideoMode.enabled.collectAsStateWithLifecycle()
     val videoUnavailable by YouTubeVideoMode.unavailable.collectAsStateWithLifecycle()
@@ -1031,6 +1049,19 @@ fun SquareApp(
         }
     }
 
+    var autoExpandedMotoId by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(activeMoto?.mediaId) {
+        val id = activeMoto?.mediaId
+        if (id == null) {
+            autoExpandedMotoId = null
+        } else if (id != autoExpandedMotoId) {
+            autoExpandedMotoId = id
+            if (expand.value < 0.5f) {
+                scope.launch { expand.animateTo(1f, expandSpec) }
+            }
+        }
+    }
+
     // Opened from outside — a tap on the media notification.
     //
     // Held as a pending request rather than acted on immediately: the media
@@ -1086,7 +1117,8 @@ fun SquareApp(
     // row with no name and no picture, which is the ghost you could not tap
     // away. Waiting for a title costs nothing, because the same effect runs
     // again when it arrives. (From HectorZL's #19.)
-    LaunchedEffect(playback.mediaId, playback.title, playback.artworkUrl) {
+    LaunchedEffect(playback.mediaId, playback.title, playback.artworkUrl, activeMoto != null) {
+        if (activeMoto != null) return@LaunchedEffect
         val uri = playback.mediaId ?: return@LaunchedEffect
         if (playback.title.isBlank()) return@LaunchedEffect
         viewModel.recordPlayed(
@@ -1171,7 +1203,34 @@ fun SquareApp(
 
     // Fetched per track. Most of the catalogue has none, so a null result is an
     // ordinary answer that shows an empty state rather than an error.
-    LaunchedEffect(playback.mediaId, playback.title, playback.artist) {
+    val activeMotoLyrics = activeMoto?.lyrics
+    val activeMotoMediaId = activeMoto?.mediaId
+    val activeMotoLyricsState = activeMoto?.lyricsState
+    LaunchedEffect(
+        playback.mediaId,
+        playback.title,
+        playback.artist,
+        activeMotoMediaId,
+        activeMotoLyrics,
+        activeMotoLyricsState,
+    ) {
+        if (activeMoto != null) {
+            when (activeMoto.lyricsState) {
+                "loaded" -> {
+                    lyrics = activeMoto.lyrics
+                    lyricsFor = activeMoto.mediaId
+                }
+                "loading" -> {
+                    lyrics = null
+                    lyricsFor = null
+                }
+                else -> {
+                    lyrics = null
+                    lyricsFor = activeMoto.mediaId
+                }
+            }
+            return@LaunchedEffect
+        }
         val uri = playback.mediaId
         if (uri == null) {
             lyrics = null
@@ -2434,7 +2493,7 @@ fun SquareApp(
                                 state = if (djSpeaking) playerState else playback,
                                 djSpeaking = djSpeaking,
                                 positionMs = positionMs,
-                                remoteLabel = remote?.takeIf { showConnectedDevice }?.let { remoteLabel },
+                                remoteLabel = activeDeviceLabel,
                                 modifier = accessoryModifier
                                     .fillMaxWidth()
                                     .then(pillGlass)
@@ -2484,19 +2543,33 @@ fun SquareApp(
                                             if (playing) RemoteConnect.pause(id)
                                             else RemoteConnect.play(id)
                                         }
+                                    } else if (activeMoto != null) {
+                                        dev.lelonio.square.data.MotoSyncBridge.sendCommand(context, "toggle")
                                     } else {
                                         player?.togglePlay()
                                     }
                                 },
                                 onNext = {
                                     if (remote != null) onRemote(RemoteConnect::next)
-                                    else player?.seekToNextMediaItem()
+                                    else if (activeMoto != null) {
+                                        dev.lelonio.square.data.MotoSyncBridge.sendCommand(context, "next")
+                                    } else player?.seekToNextMediaItem()
                                 },
                                 onPrevious = {
                                     if (remote != null) onRemote(RemoteConnect::previous)
-                                    else player?.seekToPrevious()
+                                    else if (activeMoto != null) {
+                                        dev.lelonio.square.data.MotoSyncBridge.sendCommand(context, "previous")
+                                    } else player?.seekToPrevious()
                                 },
-                                onSeek = { positionMillis -> player?.seekTo(positionMillis) },
+                                onSeek = { positionMillis ->
+                                    if (remote != null) {
+                                        onRemote { id -> RemoteConnect.seek(id, positionMillis) }
+                                    } else if (activeMoto != null) {
+                                        dev.lelonio.square.data.MotoSyncBridge.sendCommand(context, "seek", positionMillis)
+                                    } else {
+                                        player?.seekTo(positionMillis)
+                                    }
+                                },
                             )
                         }
                     } else {
@@ -3155,16 +3228,17 @@ fun SquareApp(
                                             if (playing) RemoteConnect.pause(id)
                                             else RemoteConnect.play(id)
                                         }
+                                    } else if (activeMoto != null) {
+                                        dev.lelonio.square.data.MotoSyncBridge.sendCommand(context, "toggle")
                                     } else {
                                         player?.togglePlay()
                                     }
                                 },
                                 onNext = {
                                     if (remote != null) onRemote(RemoteConnect::next)
-                                    // Skipping is about the song: a video has
-                                    // nowhere of its own to go, and the queue
-                                    // is held by the engine parked behind it.
-                                    else if (spotifyVideoOn) {
+                                    else if (activeMoto != null) {
+                                        dev.lelonio.square.data.MotoSyncBridge.sendCommand(context, "next")
+                                    } else if (spotifyVideoOn) {
                                         dev.lelonio.square.backend.spotify
                                             .SpotifyVideoMode.skip(forward = true)
                                     } else {
@@ -3173,7 +3247,9 @@ fun SquareApp(
                                 },
                                 onPrevious = {
                                     if (remote != null) onRemote(RemoteConnect::previous)
-                                    else if (spotifyVideoOn) {
+                                    else if (activeMoto != null) {
+                                        dev.lelonio.square.data.MotoSyncBridge.sendCommand(context, "previous")
+                                    } else if (spotifyVideoOn) {
                                         dev.lelonio.square.backend.spotify
                                             .SpotifyVideoMode.skip(forward = false)
                                     } else {
@@ -3183,6 +3259,8 @@ fun SquareApp(
                                 onSeek = { target ->
                                     if (remote != null) {
                                         onRemote { id -> RemoteConnect.seek(id, target) }
+                                    } else if (activeMoto != null) {
+                                        dev.lelonio.square.data.MotoSyncBridge.sendCommand(context, "seek", target)
                                     } else {
                                         player?.seekTo(target)
                                     }
@@ -3211,7 +3289,7 @@ fun SquareApp(
                                     }
                                 },
                                 queue = queue,
-                                lyrics = lyrics,
+                                lyrics = if (activeMoto != null) activeMoto.lyrics else lyrics,
                                 lyricsQuery = playback.mediaId?.takeIf { playback.title.isNotBlank() }?.let { uri ->
                                     dev.lelonio.square.backend.lyrics.LyricsQuery(
                                         uri = uri,
@@ -3225,12 +3303,21 @@ fun SquareApp(
                                 onLyricsChosen = { chosen ->
                                     lyrics = chosen
                                     lyricsFor = playback.mediaId
+                                    dev.lelonio.square.data.MotoSyncBridge.notifyManualLyrics(
+                                        context,
+                                        playback.mediaId,
+                                        chosen,
+                                    )
                                 },
                                 // Loading until the answer in hand is this
                                 // track's, which covers the wait before the
                                 // fetch has even begun.
-                                lyricsLoading = playback.mediaId != null &&
-                                    lyricsFor != playback.mediaId,
+                                lyricsLoading = if (activeMoto != null) {
+                                    activeMoto.lyricsState == "loading"
+                                } else {
+                                    playback.mediaId != null &&
+                                        lyricsFor != playback.mediaId
+                                },
                                 credits = credits,
                                 creditsLoading = creditsLoading,
                                 onWantCredits = viewModel::loadCredits,
@@ -3292,7 +3379,8 @@ fun SquareApp(
                                 // than a picture it is about to replace.
                                 coverPending = nowPlayingArtPending,
                                 devices = devices,
-                                onAnotherDevice = remote != null,
+                                onAnotherDevice = remote != null || activeMoto != null,
+                                preferLyrics = activeMoto != null,
                                 // Or playing from one of the listener's own
                                 // playlists, which it is in whether or not
                                 // that list has been read into the cache.
