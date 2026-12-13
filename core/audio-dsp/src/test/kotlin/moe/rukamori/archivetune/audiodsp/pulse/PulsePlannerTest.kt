@@ -53,9 +53,9 @@ class PulsePlannerTest {
         // Incoming beats stay where they are (its own tempo); outgoing beats are pinned onto them.
         for (i in 0..32) assertEquals(plan.inBeats[i], map.targetAt(plan.outBeats[i]), 1e-6)
         assertEquals(124.0 / 120.0, map.rateAt(plan.outBeats[10]), 1e-6)
-        // The outgoing eases in from 1.0 over 16 pulses (7.74 s > 6.48 s cap) before the lock.
+        // The outgoing eases in from 1.0 over one bar (4 × 500 ms = 2 s) right before the lock.
         val rampStart = map.sourceMs.first()
-        assertEquals(6480.0, plan.inBeats.first() - map.targetMs.first(), 1e-6)
+        assertEquals(2000.0, plan.inBeats.first() - map.targetMs.first(), 1e-6)
         assertEquals(1.0, map.rateAt(rampStart - 1.0), 1e-9)
         assertTrue(map.rateAt(rampStart + 1.0) < 1.01)
         // Past the lock it holds the incoming's tempo for the fill.

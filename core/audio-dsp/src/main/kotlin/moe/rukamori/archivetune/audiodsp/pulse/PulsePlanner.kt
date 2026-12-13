@@ -22,6 +22,9 @@ object PulsePlanner {
     const val TEMPO_RELEASE_SECONDS = 6.48
     const val RELEASE_CONTROL_POINTS = 16
     const val MAX_RELEASE_PULSES = 16
+    /** The outgoing bends its tempo over one bar right before the lock, clamped to 1–3 s. */
+    const val BEND_MIN_MS = 1000.0
+    const val BEND_MAX_MS = 3000.0
     const val POST_VOCAL_HANDOFF_PULSES = 4
     const val VOCAL_QUIET_FLOOR_DB = -42.0
     const val VOCAL_QUIET_BELOW_REF_DB = 18.0
@@ -194,7 +197,7 @@ object PulsePlanner {
 
     /**
      * The incoming song keeps its own tempo; the outgoing one bends to it. Before the lock the
-     * outgoing eases from 1.0 to the incoming's pulse over the release time, its 33 beats are
+     * outgoing eases from 1.0 to the incoming's pulse over one bar (1–3 s), its 33 beats are
      * pinned on the incoming's, then it holds the incoming's pulse as the fill for as long as that lasts.
      */
     fun tempoMaps(outBeats: DoubleArray, inBeats: DoubleArray, outPulseMs: Double): Tempo {
@@ -203,7 +206,8 @@ object PulsePlanner {
         // Outgoing ms per incoming ms over the first and last bar of the lock.
         val enter = (outBeats[bar] - outBeats[0]) / (inBeats[bar] - inBeats[0])
         val leave = (outBeats[n] - outBeats[n - bar]) / (inBeats[n] - inBeats[n - bar])
-        val rampMs = min(TEMPO_RELEASE_SECONDS * 1000, MAX_RELEASE_PULSES * outPulseMs)
+        val rampMs = (PULSES_PER_BAR * outPulseMs).coerceIn(BEND_MIN_MS, BEND_MAX_MS)
+        val tailMs = min(TEMPO_RELEASE_SECONDS * 1000, MAX_RELEASE_PULSES * outPulseMs)
         val segMs = rampMs / RELEASE_CONTROL_POINTS
         fun rel(k: Int) = 1 + (enter - 1) * smoothstep(k.toDouble() / RELEASE_CONTROL_POINTS)
         val src = ArrayList<Double>()
@@ -220,7 +224,7 @@ object PulsePlanner {
         tgt += inBeats.toList()
         src += outBeats[n] + 30_000.0 * leave
         tgt += inBeats[n] + 30_000.0
-        return Tempo(TempoMap(src.toDoubleArray(), tgt.toDoubleArray()), inBeats[n] + rampMs)
+        return Tempo(TempoMap(src.toDoubleArray(), tgt.toDoubleArray()), inBeats[n] + tailMs)
     }
 
     // ---- vocals ----
