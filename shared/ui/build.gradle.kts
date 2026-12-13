@@ -32,7 +32,7 @@ kotlin {
 android {
     namespace = "dev.lelonio.square.shared.ui"
     compileSdk = 37
-    defaultConfig { minSdk = 29 } // the synced-lyrics view (Accompanist lyrics-ui) declares 29
+    defaultConfig { minSdk = 28 }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

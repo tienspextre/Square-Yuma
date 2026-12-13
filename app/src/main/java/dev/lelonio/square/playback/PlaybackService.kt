@@ -416,6 +416,12 @@ class PlaybackService : MediaLibraryService() {
         // The notification and car buttons carry their own state (shuffle, repeat,
         // and heart/like), so they are redrawn whenever the mode or track changes.
         player.addListener(buttonsListener)
+        dev.lelonio.square.data.MotoSyncBridge.attachPlaybackService(
+            context = this,
+            scope = scope,
+            playerProvider = { player },
+            backendProvider = { container.activeBackend },
+        )
 
         scope.launch {
             container.likedStore.likedTracks.collect {
@@ -2111,6 +2117,7 @@ class PlaybackService : MediaLibraryService() {
     }
 
     override fun onDestroy() {
+        dev.lelonio.square.data.MotoSyncBridge.detachPlaybackService(this)
         SessionKeeper.engine = null
         // Before cancelling the scope: the last position is the one worth having.
         runCatching { savePlayback() }

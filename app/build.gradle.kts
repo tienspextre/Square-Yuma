@@ -48,7 +48,7 @@ android {
     defaultConfig {
         applicationId = "dev.lelonio.square"
         // cpal's Android host is AAudio, which the ndk crate gates at API 26.
-        minSdk = 29 // Accompanist lyrics-ui (the synced-lyrics view) declares 29; YumaPlayer forces it onto 26 instead.
+        minSdk = 28
         targetSdk = 35
         versionCode = 17
         versionName = "1.3.4"

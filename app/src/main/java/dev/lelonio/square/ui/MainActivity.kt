@@ -351,6 +351,11 @@ class MainActivity : ComponentActivity() {
         )
     }
 
+    override fun onResume() {
+        super.onResume()
+        dev.lelonio.square.data.MotoSyncBridge.requestPull(applicationContext)
+    }
+
     override fun onStop() {
         touchRefreshRate.reset()
         runCatching { unregisterReceiver(listenRequest) }

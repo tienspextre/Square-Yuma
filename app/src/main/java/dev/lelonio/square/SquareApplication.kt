@@ -34,6 +34,7 @@ class SquareApplication : Application(), ImageLoaderFactory {
         super.onCreate()
         // First, so a crash anywhere below is written down; see Report.
         dev.lelonio.square.diagnostics.Report.install(this)
+        dev.lelonio.square.data.MotoSyncBridge.startReceiver(this)
         // Temporary, dev builds only; see WidevineProbe.
         // YouTube's language and country, before anything asks it for a page.
         language.applyToYouTube()
