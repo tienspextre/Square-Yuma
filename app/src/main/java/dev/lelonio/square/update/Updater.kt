@@ -322,7 +322,9 @@ class Updater(context: Context) {
                 val right = b.getOrElse(i) { 0 }
                 if (left != right) return left > right
             }
-            return false
+            // Same numbers: a release is newer than its own beta ("1.3.7" over
+            // "1.3.7-beta1"), or a beta tester would never be offered the release.
+            return '-' in installed && '-' !in candidate
         }
     }
 }
