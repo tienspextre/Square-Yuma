@@ -380,7 +380,7 @@ class PlaybackService : MediaLibraryService() {
         startListeningRecorder()
         startWidgetUpdates()
         browseTree = MediaBrowseTree(this, scope, ::ensurePlayerFor, ::resumption)
-        session = MediaLibrarySession.Builder(this, player, browseTree)
+        session = MediaLibrarySession.Builder(this, carWrap(player), browseTree)
             // Without this the notification is inert to a tap: Media3 has no way
             // to know which activity owns the session. `SINGLE_TOP` so an app
             // already running comes forward rather than starting a second copy
@@ -416,6 +416,7 @@ class PlaybackService : MediaLibraryService() {
         // The notification and car buttons carry their own state (shuffle, repeat,
         // and heart/like), so they are redrawn whenever the mode or track changes.
         player.addListener(buttonsListener)
+        followCarLyrics()
         dev.lelonio.square.data.MotoSyncBridge.attachPlaybackService(
             context = this,
             scope = scope,
@@ -814,6 +815,56 @@ class PlaybackService : MediaLibraryService() {
      * only when it had to: the ordinary case is a queue of the same kind as the
      * last one, which is nothing at all.
      */
+    /** What the session holds: the player behind the lyric line Android Auto shows; see CarLyricsPlayer. */
+    private var carPlayer: CarLyricsPlayer? = null
+
+    private fun carWrap(player: androidx.media3.common.Player): CarLyricsPlayer =
+        CarLyricsPlayer(player).also { carPlayer = it }
+
+    /**
+     * Keeps [carPlayer]'s line on the lyric being sung, while the phone is in the car.
+     *
+     * A poll rather than a listener: the line changes with the position, which no
+     * player event reports. It does nothing off the car or while paused.
+     * ponytail: synced lyrics only; unsynced ones have no line to follow.
+     */
+    private fun followCarLyrics() = scope.launch {
+        val uiMode = getSystemService(android.app.UiModeManager::class.java)
+        var uri: String? = null
+        var lines: List<dev.lelonio.square.data.LyricLine> = emptyList()
+        while (true) {
+            delay(CAR_LYRICS_TICK_MS)
+            val car = carPlayer ?: continue
+            val inCar = uiMode?.currentModeType == android.content.res.Configuration.UI_MODE_TYPE_CAR ||
+                session?.connectedControllers?.any { it.packageName == GEARHEAD } == true
+            val item = car.currentMediaItem
+            if (!inCar || item == null) {
+                car.line = null
+                continue
+            }
+            if (item.mediaId != uri) {
+                // Set before the fetch: a track change during it shows up as a
+                // mismatch on the next tick and is fetched in turn.
+                uri = item.mediaId
+                lines = emptyList()
+                car.line = null
+                val meta = item.mediaMetadata
+                lines = runCatching {
+                    container.activeBackend.lyrics(
+                        item.mediaId,
+                        meta.title?.toString().orEmpty(),
+                        meta.artist?.toString().orEmpty(),
+                        car.duration.coerceAtLeast(0),
+                    )
+                }.getOrNull()?.takeIf { it.synced }?.lines.orEmpty()
+            }
+            if (!car.isPlaying) continue
+            val at = car.currentPosition
+            car.line = lines.lastOrNull { (it.startTimeMs ?: Long.MAX_VALUE) <= at }
+                ?.text?.takeIf { it.isNotBlank() }
+        }
+    }
+
     suspend fun ensurePlayerFor(firstUri: String?) {
         pendingWebPlayback = null
         val wanted = if (firstUri != null && dev.lelonio.square.data.LocalLibrary.isLocal(firstUri)) {
@@ -1084,7 +1135,7 @@ class PlaybackService : MediaLibraryService() {
             playerKind = kind
             player = buildPlayer(kind)
             player.addListener(buttonsListener)
-            session?.player = player
+            session?.player = carWrap(player)
             redrawButtons()
             // The queue on disk belongs to this player when it is the one being
             // restored into — leaving it out is what made a local song paused
@@ -1109,7 +1160,7 @@ class PlaybackService : MediaLibraryService() {
             playerKind = kind
             player = parked
             player.addListener(buttonsListener)
-            session?.player = player
+            session?.player = carWrap(player)
             redrawButtons()
             if (restore) restoreQueue()
             observeForSaving()
@@ -1139,7 +1190,7 @@ class PlaybackService : MediaLibraryService() {
 
         player = buildPlayer(kind)
         player.addListener(buttonsListener)
-        session?.player = player
+        session?.player = carWrap(player)
         redrawButtons()
         followReverb()
         // The engine is what the Spotify player plays through, so it is started
@@ -2152,6 +2203,12 @@ class PlaybackService : MediaLibraryService() {
 
     companion object {
         private const val TAG = "PlaybackService"
+
+        /** How often the car's lyric line is checked against the position. */
+        private const val CAR_LYRICS_TICK_MS = 300L
+
+        /** Android Auto's own package, as it connects to the session. */
+        private const val GEARHEAD = "com.google.android.projection.gearhead"
 
         /** How long the music takes to go quiet at the end of a sleep timer. */
         private const val SLEEP_FADE_MS = 6_000L

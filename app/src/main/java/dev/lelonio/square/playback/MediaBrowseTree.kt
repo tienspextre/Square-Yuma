@@ -457,7 +457,8 @@ class MediaBrowseTree(
         parentId == ID_RECENT ->
             app.recentStore.tracks.value.map { playable(ID_RECENT, it) }
 
-        parentId.startsWith("spotify:") || parentId.startsWith("subsonic:") || parentId.startsWith("local:") ->
+        parentId.startsWith("spotify:") || parentId.startsWith("subsonic:") || parentId.startsWith("local:") ||
+            parentId.startsWith("ytmusic:") ->
             tracksOf(parentId).map { playable(parentId, it) }
 
         else -> emptyList()
