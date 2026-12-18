@@ -1093,12 +1093,17 @@ class LibrespotPlayer(
         // seek bar read 0:00 while the engine is already further in, and nothing
         // corrects it until the first position event — which never arrives at
         // all while paused.
-        positionMs = startPositionMs
+        val safePositionMs = if (startPositionMs == androidx.media3.common.C.TIME_UNSET || startPositionMs < 0L) {
+            0L
+        } else {
+            startPositionMs
+        }
+        positionMs = safePositionMs
         playbackState = Player.STATE_BUFFERING
         // `first` is only read to check there is something playable; the engine
         // is handed the whole list.
         check(first.uri.isNotEmpty())
-        pushQueue(startPlaying = playWhenReady, positionMs = startPositionMs.toInt())
+        pushQueue(startPlaying = playWhenReady, positionMs = safePositionMs.toInt())
         invalidateState()
         return Futures.immediateVoidFuture()
     }

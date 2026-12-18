@@ -867,21 +867,26 @@ class PlaybackService : MediaLibraryService() {
 
     suspend fun ensurePlayerFor(firstUri: String?) {
         pendingWebPlayback = null
-        val wanted = if (firstUri != null && dev.lelonio.square.data.LocalLibrary.isLocal(firstUri)) {
-            PlayerKind.LOCAL
-        } else {
-            kindFor(container.preferences.backend.value).let { kind ->
-                // An account Spotify refuses its keys goes on playing the web
-                // player's way, once the engine is up to lend it a token.
-                if (kind == PlayerKind.SPOTIFY && webPlaybackNeeded()) {
-                    if (dev.lelonio.square.playback.websdk.WebSdkRecovery.isConfigured(this)) {
-                        PlayerKind.SPOTIFY_WEB
-                    } else {
-                        dev.lelonio.square.playback.websdk.WebSdkRecovery.requestSetup()
-                        kind
-                    }
-                } else kind
-            }
+        val requestedKind = when {
+            firstUri != null && (dev.lelonio.square.data.LocalLibrary.isLocal(firstUri) || firstUri.startsWith("subsonic:")) ->
+                PlayerKind.LOCAL
+            firstUri != null && firstUri.startsWith("ytmusic:") ->
+                PlayerKind.YOUTUBE
+            firstUri != null && firstUri.startsWith("spotify:") ->
+                PlayerKind.SPOTIFY
+            else -> kindFor(container.preferences.backend.value)
+        }
+        val wanted = requestedKind.let { kind ->
+            // An account Spotify refuses its keys goes on playing the web
+            // player's way, once the engine is up to lend it a token.
+            if (kind == PlayerKind.SPOTIFY && webPlaybackNeeded()) {
+                if (dev.lelonio.square.playback.websdk.WebSdkRecovery.isConfigured(this)) {
+                    PlayerKind.SPOTIFY_WEB
+                } else {
+                    dev.lelonio.square.playback.websdk.WebSdkRecovery.requestSetup()
+                    kind
+                }
+            } else kind
         }
         if (wanted == playerKind) return
 
@@ -2064,7 +2069,9 @@ class PlaybackService : MediaLibraryService() {
         )
         player.repeatMode = saved.repeatMode
         // ponytail: the mode comes back, not the exact order; the engine redraws it from the current song.
-        if (playerKind == PlayerKind.LOCAL && saved.shuffleMode) player.shuffleModeEnabled = true
+        if ((playerKind == PlayerKind.LOCAL || playerKind == PlayerKind.YOUTUBE) && saved.shuffleMode) {
+            player.shuffleModeEnabled = true
+        }
         player.prepare()
         android.util.Log.i(TAG, "restored ${saved.tracks.size} tracks at ${saved.index}")
     }

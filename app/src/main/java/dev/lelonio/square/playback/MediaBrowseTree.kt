@@ -22,9 +22,16 @@ import dev.lelonio.square.data.Catalog
 import dev.lelonio.square.data.CatalogTrack
 import dev.lelonio.square.data.toCatalogTrack
 import dev.lelonio.square.nativecore.NativeBridge
+import dev.lelonio.square.ui.EXTRA_ALBUM_URI
+import dev.lelonio.square.ui.EXTRA_ARTIST_NAMES
+import dev.lelonio.square.ui.EXTRA_ARTIST_URI
+import dev.lelonio.square.ui.EXTRA_ARTIST_URIS
 import dev.lelonio.square.ui.EXTRA_CONTEXT_LABEL
 import dev.lelonio.square.ui.EXTRA_CONTEXT_ORDERED
 import dev.lelonio.square.ui.EXTRA_CONTEXT_URI
+import dev.lelonio.square.ui.EXTRA_EXPLICIT
+import java.net.URLDecoder
+import java.net.URLEncoder
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -229,7 +236,11 @@ class MediaBrowseTree(
             dev.lelonio.square.data.SmartShuffle.COMMAND -> {
                 return scope.future {
                     try {
-                        if (player is LibrespotPlayer) player.cycleShuffle()
+                        var core = player
+                        while (core is androidx.media3.common.ForwardingPlayer) {
+                            core = core.wrappedPlayer
+                        }
+                        if (core is LibrespotPlayer) core.cycleShuffle()
                         else player.shuffleModeEnabled = !player.shuffleModeEnabled
                         SessionResult(SessionResult.RESULT_SUCCESS)
                     } catch (e: Exception) {
@@ -427,8 +438,8 @@ class MediaBrowseTree(
 
         // Media3 hands the page through untouched; a browser that asks for one
         // and gets the whole list shows the first page repeated forever.
-        val from = (page * pageSize).coerceAtMost(children.size)
-        val to = (from + pageSize).coerceAtMost(children.size)
+        val from = (page.toLong() * pageSize.toLong()).coerceIn(0L, children.size.toLong()).toInt()
+        val to = (from.toLong() + pageSize.toLong()).coerceIn(from.toLong(), children.size.toLong()).toInt()
         LibraryResult.ofItemList(ImmutableList.copyOf(children.subList(from, to)), params)
     }
 
@@ -509,8 +520,8 @@ class MediaBrowseTree(
     ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> = scope.future {
         val node = searchNode(query)
         val items = search(query).map { playable(node, it) }
-        val from = (page * pageSize).coerceAtMost(items.size)
-        val to = (from + pageSize).coerceAtMost(items.size)
+        val from = (page.toLong() * pageSize.toLong()).coerceIn(0L, items.size.toLong()).toInt()
+        val to = (from.toLong() + pageSize.toLong()).coerceIn(from.toLong(), items.size.toLong()).toInt()
         LibraryResult.ofItemList(ImmutableList.copyOf(items.subList(from, to)), params)
     }
 
@@ -564,37 +575,72 @@ class MediaBrowseTree(
         startIndex: Int,
         startPositionMs: Long,
     ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> = scope.future {
+        val safePositionMs = if (startPositionMs == androidx.media3.common.C.TIME_UNSET || startPositionMs < 0L) {
+            0L
+        } else {
+            startPositionMs
+        }
+
         // "Play X" from an assistant, the car or the app's own MEDIA_PLAY_FROM_SEARCH: an item
         // that carries only the words spoken.
         mediaItems.singleOrNull()?.requestMetadata?.searchQuery?.let { return@future playFromSearch(it) }
-        ensurePlayerFor(
-            mediaItems.getOrNull(startIndex.coerceAtLeast(0))?.mediaId
-                ?: mediaItems.firstOrNull()?.mediaId,
-        )
 
         val single = mediaItems.singleOrNull()
-        val parts = single?.mediaId?.let(::splitTrackId)
-            ?: return@future MediaSession.MediaItemsWithStartPosition(
-                mediaItems.map(::stripBrowseId).toMutableList(),
-                startIndex,
-                startPositionMs,
-            )
-
-        val (parentId, trackUri) = parts
-        val tracks = tracksOf(parentId)
-        val index = tracks.indexOfFirst { it.uri == trackUri }
-        if (index < 0) {
+        val parts = single?.mediaId?.let(::decodeBrowseTrackId)
+        if (parts != null) {
+            val (parentId, trackUri) = parts
+            ensurePlayerFor(trackUri)
+            val rawTracks = tracksOf(parentId)
+            // Recent can mix tracks across backends; keep items compatible with the selected player.
+            val tracks = if (parentId == ID_RECENT) {
+                val family = playerFamilyOf(trackUri)
+                if (family.isEmpty()) rawTracks else rawTracks.filter { playerFamilyOf(it.uri) == family }
+            } else {
+                rawTracks
+            }
+            val index = tracks.indexOfFirst { it.uri == trackUri }
+            if (index >= 0) {
+                return@future MediaSession.MediaItemsWithStartPosition(
+                    tracks.map { queueItem(it, parentId) }.toMutableList(),
+                    index,
+                    safePositionMs,
+                )
+            }
             return@future MediaSession.MediaItemsWithStartPosition(
-                mediaItems.map(::stripBrowseId).toMutableList(),
-                startIndex,
-                startPositionMs,
+                mutableListOf(stripBrowseId(single)),
+                0,
+                safePositionMs,
             )
         }
 
+        if (single != null && isPlayableContainerId(single.mediaId)) {
+            val rawTracks = tracksOf(single.mediaId)
+            if (rawTracks.isNotEmpty()) {
+                val firstUri = rawTracks.first().uri
+                val tracks = if (single.mediaId == ID_RECENT) {
+                    val family = playerFamilyOf(firstUri)
+                    if (family.isEmpty()) rawTracks else rawTracks.filter { playerFamilyOf(it.uri) == family }
+                } else {
+                    rawTracks
+                }
+                ensurePlayerFor(firstUri)
+                return@future MediaSession.MediaItemsWithStartPosition(
+                    tracks.map { queueItem(it, single.mediaId) }.toMutableList(),
+                    0,
+                    safePositionMs,
+                )
+            }
+        }
+
+        val resolved = mediaItems.map(::stripBrowseId).toMutableList()
+        val safeStartIndex = if (startIndex == androidx.media3.common.C.INDEX_UNSET) 0 else startIndex
+        val firstPlayableUri = resolved.getOrNull(safeStartIndex.coerceAtLeast(0))?.mediaId
+            ?: resolved.firstOrNull()?.mediaId
+        ensurePlayerFor(firstPlayableUri)
         MediaSession.MediaItemsWithStartPosition(
-            tracks.map { queueItem(it, parentId) }.toMutableList(),
-            index,
-            startPositionMs,
+            resolved,
+            if (startIndex == androidx.media3.common.C.INDEX_UNSET) 0 else startIndex,
+            safePositionMs,
         )
     }
 
@@ -625,29 +671,43 @@ class MediaBrowseTree(
     ): ListenableFuture<MutableList<MediaItem>> =
         Futures.immediateFuture(mediaItems.map(::stripBrowseId).toMutableList())
 
-    /** Turns a browse id back into the plain Spotify URI [PlayQueue] insists on. */
+    /** Turns a browse id back into the plain playable URI, ensuring [MediaItem.localConfiguration] is present. */
     private fun stripBrowseId(item: MediaItem): MediaItem {
-        val uri = splitTrackId(item.mediaId)?.second ?: return item
-        return item.buildUpon().setMediaId(uri).build()
+        val uri = decodeBrowseTrackId(item.mediaId)?.second ?: item.mediaId
+        val needsId = uri != item.mediaId
+        val needsUri = item.localConfiguration == null && uri.isNotBlank()
+        if (!needsId && !needsUri) return item
+        return item.buildUpon().apply {
+            if (needsId) setMediaId(uri)
+            if (needsUri) setUri(uri)
+        }.build()
     }
 
     private fun queueItem(track: CatalogTrack, parentId: String): MediaItem =
         MediaItem.Builder()
             .setMediaId(track.uri)
+            .setUri(track.uri)
             .setMediaMetadata(
                 metadata(track)
                     .setExtras(
                         Bundle().apply {
-                            // Only a real context can be handed to the engine as
-                            // one; a search result list is a set of tracks that
-                            // happen to be together.
-                            if (parentId.startsWith("spotify:")) {
+                            val isRealContext = parentId.startsWith("spotify:") ||
+                                parentId.startsWith("ytmusic:") ||
+                                parentId.startsWith("subsonic:") ||
+                                parentId.startsWith("local:")
+                            if (isRealContext) {
                                 putString(EXTRA_CONTEXT_URI, parentId)
-                                putBoolean(EXTRA_CONTEXT_ORDERED, true)
-                            } else {
-                                putBoolean(EXTRA_CONTEXT_ORDERED, false)
                             }
+                            putBoolean(EXTRA_CONTEXT_ORDERED, parentId.startsWith("spotify:"))
                             nodeLabels[parentId]?.let { putString(EXTRA_CONTEXT_LABEL, it) }
+                            track.artistUri?.let { putString(EXTRA_ARTIST_URI, it) }
+                            track.albumUri?.let { putString(EXTRA_ALBUM_URI, it) }
+                            if (track.explicit) putBoolean(EXTRA_EXPLICIT, true)
+                            val credited = track.artists.filter { it.uri != null }
+                            if (credited.isNotEmpty()) {
+                                putStringArrayList(EXTRA_ARTIST_NAMES, ArrayList(credited.map { it.name }))
+                                putStringArrayList(EXTRA_ARTIST_URIS, ArrayList(credited.map { it.uri!! }))
+                            }
                         },
                     )
                     .build(),
@@ -685,28 +745,15 @@ class MediaBrowseTree(
             .setTitle(track.name)
             .setArtist(track.artist)
             .setAlbumTitle(track.album)
-            .setDurationMs(track.durationMs)
+            .setDurationMs(track.durationMs.takeIf { it > 0 })
             .setArtworkUri(track.artworkUrl?.let(Uri::parse))
             .setIsBrowsable(false)
             .setIsPlayable(true)
             .setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC)
 
-    private fun trackId(parentId: String, trackUri: String) = "$TRACK_PREFIX$parentId/$trackUri"
+    private fun trackId(parentId: String, trackUri: String) = encodeBrowseTrackId(parentId, trackUri)
 
-    /**
-     * Splits a browse id back into node and track.
-     *
-     * `/` is the separator because no Spotify URI contains one, so a playlist id
-     * can be embedded whole without escaping. Split from the *last* one: a
-     * search node carries the query, and a query may well contain a slash.
-     */
-    private fun splitTrackId(mediaId: String): Pair<String, String>? {
-        if (!mediaId.startsWith(TRACK_PREFIX)) return null
-        val body = mediaId.removePrefix(TRACK_PREFIX)
-        val cut = body.lastIndexOf('/')
-        if (cut <= 0) return null
-        return body.take(cut) to body.substring(cut + 1)
-    }
+    private fun splitTrackId(mediaId: String): Pair<String, String>? = decodeBrowseTrackId(mediaId)
 
     private fun notFound(): LibraryResult<MediaItem> =
         LibraryResult.ofError(LibraryResult.RESULT_ERROR_BAD_VALUE)
@@ -730,7 +777,7 @@ class MediaBrowseTree(
     // Only Spotify needs the native session; Subsonic/Local answer over HTTP or from disk.
     private fun ready() = app.activeBackend.id != dev.lelonio.square.backend.BackendId.SPOTIFY || NativeBridge.isConnected
 
-    private companion object {
+    internal companion object {
         const val TAG = "MediaBrowseTree"
 
         /** The two modes the car cannot reach through the standard transport. */
@@ -750,5 +797,35 @@ class MediaBrowseTree(
 
         const val CONNECT_TRIES = 40
         const val CONNECT_POLL_MS = 250L
+
+        internal fun encodeBrowseTrackId(parentId: String, trackUri: String): String =
+            "$TRACK_PREFIX${URLEncoder.encode(parentId, "UTF-8")}/$trackUri"
+
+        internal fun decodeBrowseTrackId(mediaId: String): Pair<String, String>? {
+            if (!mediaId.startsWith(TRACK_PREFIX)) return null
+            val body = mediaId.removePrefix(TRACK_PREFIX)
+            val cut = body.indexOf('/')
+            if (cut <= 0 || cut >= body.lastIndex) return null
+            val parentId = runCatching { URLDecoder.decode(body.take(cut), "UTF-8") }.getOrNull() ?: return null
+            return parentId to body.substring(cut + 1)
+        }
+
+        internal fun isPlayableContainerId(mediaId: String): Boolean = when {
+            mediaId == ID_RECENT -> true
+            mediaId.startsWith("spotify:") ->
+                !mediaId.startsWith("spotify:track:") && !mediaId.startsWith("spotify:episode:")
+            mediaId.startsWith("ytmusic:") ->
+                !mediaId.startsWith("ytmusic:track:") && !mediaId.startsWith("ytmusic:video:")
+            mediaId.startsWith("subsonic:") -> !mediaId.startsWith("subsonic:track:")
+            mediaId.startsWith("local:") -> !mediaId.startsWith("local:track:")
+            else -> false
+        }
+
+        internal fun playerFamilyOf(uri: String): String = when {
+            uri.startsWith("local:") || uri.startsWith("subsonic:") -> "local"
+            uri.startsWith("ytmusic:") -> "youtube"
+            uri.startsWith("spotify:") -> "spotify"
+            else -> ""
+        }
     }
 }

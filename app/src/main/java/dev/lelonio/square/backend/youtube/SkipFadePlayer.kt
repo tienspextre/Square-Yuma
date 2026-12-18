@@ -1,13 +1,14 @@
 package dev.lelonio.square.backend.youtube
 
+import androidx.media3.common.C
+import androidx.media3.common.FlagSet
+import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.common.ForwardingPlayer
-import dev.lelonio.square.playback.ShuffleOrders.shuffleFromCurrent
-import dev.lelonio.square.playback.ShuffleOrders.afterInsert
-import dev.lelonio.square.playback.ShuffleOrders.moveInPlayOrder
+import dev.lelonio.square.playback.ExoShuffleController
 import dev.lelonio.square.playback.ShuffleOrders.queueInsertAt
+import java.util.concurrent.CopyOnWriteArraySet
 
 /** Keeps the public queue on the main player while its outgoing audio overlaps the next song. */
 @UnstableApi
@@ -18,7 +19,20 @@ class SkipFadePlayer(
     private val fadeMs: () -> Int,
 ) : ForwardingPlayer(player) {
 
+    private val shuffleController = ExoShuffleController()
+    private val externalListeners = CopyOnWriteArraySet<Player.Listener>()
+
     private fun changing(change: () -> Unit) = fades.changeWith(fadeMs(), change)
+
+    override fun addListener(listener: Player.Listener) {
+        externalListeners += listener
+        super.addListener(listener)
+    }
+
+    override fun removeListener(listener: Player.Listener) {
+        externalListeners -= listener
+        super.removeListener(listener)
+    }
 
     override fun release() {
         fades.release()
@@ -29,27 +43,44 @@ class SkipFadePlayer(
     // Hand-queued songs land after the song playing (see ShuffleOrders.queueInsertAt); ExoPlayer
     // on its own appends, which put a queued song behind the rest of the playlist or the radio.
 
-    override fun addMediaItem(mediaItem: MediaItem) = addMediaItems(mutableListOf(mediaItem))
+    override fun addMediaItem(mediaItem: MediaItem) = addMediaItems(mediaItemCount, mutableListOf(mediaItem))
 
     override fun addMediaItems(mediaItems: MutableList<MediaItem>) = addMediaItems(mediaItemCount, mediaItems)
 
     override fun addMediaItem(index: Int, mediaItem: MediaItem) = addMediaItems(index, mutableListOf(mediaItem))
 
     override fun addMediaItems(index: Int, mediaItems: MutableList<MediaItem>) {
-        val at = queueInsertAt(mediaItems, index)
+        val at = queueInsertAt(mediaItems, index.coerceIn(0, mediaItemCount))
         super.addMediaItems(at, mediaItems)
-        exo?.afterInsert(at, mediaItems)
+        exo?.let { shuffleController.onItemsAdded(it, at, mediaItems) }
     }
 
-    override fun moveMediaItem(currentIndex: Int, newIndex: Int) {
-        val e = exo ?: return super.moveMediaItem(currentIndex, newIndex)
-        e.moveInPlayOrder(currentIndex, newIndex) { super.moveMediaItem(currentIndex, newIndex) }
-    }
+    override fun moveMediaItem(currentIndex: Int, newIndex: Int) =
+        moveMediaItems(currentIndex, currentIndex + 1, newIndex)
 
     override fun moveMediaItems(fromIndex: Int, toIndex: Int, newIndex: Int) {
-        val e = exo
-        if (e == null || toIndex != fromIndex + 1) return super.moveMediaItems(fromIndex, toIndex, newIndex)
-        e.moveInPlayOrder(fromIndex, newIndex) { super.moveMediaItems(fromIndex, toIndex, newIndex) }
+        super.moveMediaItems(fromIndex, toIndex, newIndex)
+        shuffleController.onItemsMoved(fromIndex, toIndex, newIndex)
+    }
+
+    override fun removeMediaItem(index: Int) = removeMediaItems(index, index + 1)
+
+    override fun removeMediaItems(fromIndex: Int, toIndex: Int) {
+        super.removeMediaItems(fromIndex, toIndex)
+        shuffleController.onItemsRemoved(fromIndex, toIndex)
+    }
+
+    override fun replaceMediaItem(index: Int, mediaItem: MediaItem) =
+        replaceMediaItems(index, index + 1, mutableListOf(mediaItem))
+
+    override fun replaceMediaItems(fromIndex: Int, toIndex: Int, mediaItems: MutableList<MediaItem>) {
+        super.replaceMediaItems(fromIndex, toIndex, mediaItems)
+        shuffleController.onItemsReplaced(fromIndex, toIndex, mediaItems.size)
+    }
+
+    override fun clearMediaItems() {
+        super.clearMediaItems()
+        shuffleController.onCleared()
     }
 
     override fun seekToNext() = changing { super.seekToNext() }
@@ -76,30 +107,59 @@ class SkipFadePlayer(
         }
     }
 
-    override fun setMediaItem(mediaItem: MediaItem) = changing { super.setMediaItem(mediaItem) }
+    override fun setMediaItem(mediaItem: MediaItem) =
+        changing { shuffleController.onSingleItemSet(); super.setMediaItem(mediaItem) }
 
     override fun setMediaItem(mediaItem: MediaItem, startPositionMs: Long) =
-        changing { super.setMediaItem(mediaItem, startPositionMs) }
+        changing { shuffleController.onSingleItemSet(); super.setMediaItem(mediaItem, startPositionMs) }
 
     override fun setMediaItem(mediaItem: MediaItem, resetPosition: Boolean) =
-        changing { super.setMediaItem(mediaItem, resetPosition) }
+        changing { shuffleController.onSingleItemSet(); super.setMediaItem(mediaItem, resetPosition) }
 
-    override fun setMediaItems(mediaItems: MutableList<MediaItem>) =
-        changing { super.setMediaItems(mediaItems); exo?.shuffleFromCurrent() }
+    override fun setMediaItems(mediaItems: MutableList<MediaItem>) = changing {
+        val (items, start) = shuffleController.prepareSetMediaItems(mediaItems, 0)
+        if (shuffleController.enabled && items.size >= 2) {
+            super.setMediaItems(items.toMutableList(), start, C.TIME_UNSET)
+        } else {
+            super.setMediaItems(items.toMutableList())
+        }
+    }
 
-    override fun setMediaItems(mediaItems: MutableList<MediaItem>, resetPosition: Boolean) =
-        changing { super.setMediaItems(mediaItems, resetPosition); exo?.shuffleFromCurrent() }
+    override fun setMediaItems(mediaItems: MutableList<MediaItem>, resetPosition: Boolean) = changing {
+        val baseIndex = if (resetPosition) 0 else currentMediaItemIndex.coerceIn(0, maxOf(0, mediaItems.lastIndex))
+        val basePos = if (resetPosition) C.TIME_UNSET else currentPosition
+        val (items, start) = shuffleController.prepareSetMediaItems(mediaItems, baseIndex)
+        if (shuffleController.enabled && items.size >= 2) {
+            super.setMediaItems(items.toMutableList(), start, basePos)
+        } else {
+            super.setMediaItems(items.toMutableList(), resetPosition)
+        }
+    }
 
     override fun setMediaItems(
         mediaItems: MutableList<MediaItem>,
         startIndex: Int,
         startPositionMs: Long,
-    ) = changing { super.setMediaItems(mediaItems, startIndex, startPositionMs); exo?.shuffleFromCurrent() }
+    ) = changing {
+        val (items, start) = shuffleController.prepareSetMediaItems(mediaItems, startIndex)
+        super.setMediaItems(items.toMutableList(), start, startPositionMs)
+    }
+
+    override fun getShuffleModeEnabled(): Boolean = shuffleController.enabled
 
     override fun setShuffleModeEnabled(shuffleModeEnabled: Boolean) {
-        // From the song playing: everything else, before it in the list or after, is still to come.
-        if (shuffleModeEnabled) exo?.shuffleFromCurrent()
-        super.setShuffleModeEnabled(shuffleModeEnabled)
+        if (shuffleModeEnabled == shuffleController.enabled) return
+        val target = exo
+        if (target != null) {
+            if (!shuffleController.setEnabled(target, shuffleModeEnabled)) return
+            val events = FlagSet.Builder().add(Player.EVENT_SHUFFLE_MODE_ENABLED_CHANGED).build()
+            externalListeners.forEach {
+                it.onShuffleModeEnabledChanged(shuffleModeEnabled)
+                it.onEvents(this, Player.Events(events))
+            }
+        } else {
+            super.setShuffleModeEnabled(shuffleModeEnabled)
+        }
     }
 
     private val exo get() = wrappedPlayer as? androidx.media3.exoplayer.ExoPlayer

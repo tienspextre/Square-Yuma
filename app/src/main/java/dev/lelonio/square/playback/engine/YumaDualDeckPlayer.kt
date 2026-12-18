@@ -3,6 +3,7 @@ package dev.lelonio.square.playback.engine
 import android.content.Context
 import androidx.annotation.OptIn
 import androidx.media3.common.C
+import androidx.media3.common.FlagSet
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
@@ -20,11 +21,10 @@ import dev.lelonio.square.playback.AudioEffects
 import dev.lelonio.square.playback.AutomixStateHolder
 import dev.lelonio.square.playback.BungeeAudioProcessor
 import dev.lelonio.square.playback.BungeeProcessorChain
-import dev.lelonio.square.playback.ShuffleOrders.copyShuffleOrder
-import dev.lelonio.square.playback.ShuffleOrders.shuffleFromCurrent
-import dev.lelonio.square.playback.ShuffleOrders.afterInsert
-import dev.lelonio.square.playback.ShuffleOrders.moveInPlayOrder
+import dev.lelonio.square.playback.ExoShuffleController
+import dev.lelonio.square.playback.ShuffleOrders
 import dev.lelonio.square.playback.ShuffleOrders.queueInsertAt
+import java.util.concurrent.CopyOnWriteArraySet
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -98,6 +98,19 @@ class YumaDualDeckPlayer private constructor(
     private var lastTriggeredIndex: Int = C.INDEX_UNSET
     private var lastTriggeredMediaId: String? = null
     private var lastSeekTimestamp: Long = 0L
+
+    private val shuffleController = ExoShuffleController()
+    private val externalListeners = CopyOnWriteArraySet<Player.Listener>()
+
+    override fun addListener(listener: Player.Listener) {
+        externalListeners += listener
+        forwardingPlayer.addListener(listener)
+    }
+
+    override fun removeListener(listener: Player.Listener) {
+        externalListeners -= listener
+        forwardingPlayer.removeListener(listener)
+    }
 
     // The listener's own speed/pitch. A beat-matched handoff leaves the new song at the old one's
     // tempo and eases it back here, so the decks' live parameters are not always this.
@@ -513,13 +526,11 @@ class YumaDualDeckPlayer private constructor(
         val standby = standbyDeck.player
         standby.playWhenReady = false
         standby.volume = 0f
-        // The standby becomes the active deck after handoff, so it must carry the user's modes.
+        // The standby becomes the active deck after handoff, so it must carry the user's repeat mode.
+        // Shuffle is stored physically in the timeline order itself.
         standby.repeatMode = active.repeatMode
-        standby.shuffleModeEnabled = active.shuffleModeEnabled
+        standby.shuffleModeEnabled = false
         standby.setMediaItems(queueItems, targetIndex, cueInMs)
-        // The same shuffled order, read off the active deck's timeline: a fresh one here skipped
-        // and repeated songs after every handoff.
-        standby.copyShuffleOrder(active)
         standby.pauseAtEndOfMediaItems = true
         standby.playbackParameters = userParams
         standby.prepare()
@@ -1018,7 +1029,7 @@ class YumaDualDeckPlayer private constructor(
         )
         if (live(a) || live(b)) return true
         val active = activeDeck.player
-        val key = active.mediaItemCount to active.shuffleModeEnabled
+        val key = active.mediaItemCount to shuffleController.enabled
         if (albumQueueKey != key) {
             albumQueueKey = key
             albumQueue = TransitionRules.isAlbumPlaythrough(
@@ -1027,7 +1038,7 @@ class YumaDualDeckPlayer private constructor(
                         m.albumTitle?.toString() to (m.albumArtist ?: m.artist)?.toString()
                     }
                 },
-                active.shuffleModeEnabled,
+                shuffleController.enabled,
             )
         }
         // Mixed only when asked for in settings.
@@ -1358,27 +1369,61 @@ class YumaDualDeckPlayer private constructor(
         forwardingPlayer.seekToPreviousMediaItem()
     }
 
+    override fun setMediaItem(mediaItem: MediaItem) {
+        albumQueueKey = null
+        beforeSeek()
+        shuffleController.onSingleItemSet()
+        forwardingPlayer.setMediaItem(mediaItem)
+        triggerAnalysisForCurrentAndNext()
+    }
+
+    override fun setMediaItem(mediaItem: MediaItem, startPositionMs: Long) {
+        albumQueueKey = null
+        beforeSeek()
+        shuffleController.onSingleItemSet()
+        forwardingPlayer.setMediaItem(mediaItem, startPositionMs)
+        triggerAnalysisForCurrentAndNext()
+    }
+
+    override fun setMediaItem(mediaItem: MediaItem, resetPosition: Boolean) {
+        albumQueueKey = null
+        beforeSeek()
+        shuffleController.onSingleItemSet()
+        forwardingPlayer.setMediaItem(mediaItem, resetPosition)
+        triggerAnalysisForCurrentAndNext()
+    }
+
     override fun setMediaItems(mediaItems: List<MediaItem>) {
         albumQueueKey = null
         beforeSeek()
-        forwardingPlayer.setMediaItems(mediaItems)
-        activeDeck.player.shuffleFromCurrent()
+        val (items, start) = shuffleController.prepareSetMediaItems(mediaItems, 0)
+        if (shuffleController.enabled && items.size >= 2) {
+            forwardingPlayer.setMediaItems(items, start, C.TIME_UNSET)
+        } else {
+            forwardingPlayer.setMediaItems(items)
+        }
         triggerAnalysisForCurrentAndNext()
     }
 
     override fun setMediaItems(mediaItems: List<MediaItem>, resetPosition: Boolean) {
         albumQueueKey = null
         beforeSeek()
-        forwardingPlayer.setMediaItems(mediaItems, resetPosition)
-        activeDeck.player.shuffleFromCurrent()
+        val baseIndex = if (resetPosition) 0 else activeDeck.player.currentMediaItemIndex.coerceIn(0, maxOf(0, mediaItems.lastIndex))
+        val basePos = if (resetPosition) C.TIME_UNSET else activeDeck.player.currentPosition
+        val (items, start) = shuffleController.prepareSetMediaItems(mediaItems, baseIndex)
+        if (shuffleController.enabled && items.size >= 2) {
+            forwardingPlayer.setMediaItems(items, start, basePos)
+        } else {
+            forwardingPlayer.setMediaItems(items, resetPosition)
+        }
         triggerAnalysisForCurrentAndNext()
     }
 
     override fun setMediaItems(mediaItems: List<MediaItem>, startIndex: Int, startPositionMs: Long) {
         albumQueueKey = null
         beforeSeek()
-        forwardingPlayer.setMediaItems(mediaItems, startIndex, startPositionMs)
-        activeDeck.player.shuffleFromCurrent()
+        val (items, start) = shuffleController.prepareSetMediaItems(mediaItems, startIndex)
+        forwardingPlayer.setMediaItems(items, start, startPositionMs)
         triggerAnalysisForCurrentAndNext()
     }
 
@@ -1391,8 +1436,11 @@ class YumaDualDeckPlayer private constructor(
     override fun addMediaItems(index: Int, mediaItems: List<MediaItem>) {
         // Hand-queued songs after the song playing, not at the end of the playlist.
         val at = activeDeck.player.queueInsertAt(mediaItems, index.coerceIn(0, mediaItemCount))
+        if (isCrossfading && shuffleController.enabled && !mediaItems.all(ShuffleOrders::isQueued)) {
+            cancelCrossfade()
+        }
         forwardingPlayer.addMediaItems(at, mediaItems)
-        activeDeck.player.afterInsert(at, mediaItems)
+        shuffleController.onItemsAdded(activeDeck.player, at, mediaItems)
         afterQueueEdit { it.addMediaItems(at, mediaItems) }
     }
 
@@ -1400,17 +1448,15 @@ class YumaDualDeckPlayer private constructor(
 
     override fun removeMediaItems(fromIndex: Int, toIndex: Int) {
         forwardingPlayer.removeMediaItems(fromIndex, toIndex)
+        shuffleController.onItemsRemoved(fromIndex, toIndex)
         afterQueueEdit { it.removeMediaItems(fromIndex, toIndex) }
     }
 
     override fun moveMediaItem(currentIndex: Int, newIndex: Int) = moveMediaItems(currentIndex, currentIndex + 1, newIndex)
 
     override fun moveMediaItems(fromIndex: Int, toIndex: Int, newIndex: Int) {
-        if (toIndex == fromIndex + 1) {
-            activeDeck.player.moveInPlayOrder(fromIndex, newIndex) { forwardingPlayer.moveMediaItems(fromIndex, toIndex, newIndex) }
-        } else {
-            forwardingPlayer.moveMediaItems(fromIndex, toIndex, newIndex)
-        }
+        forwardingPlayer.moveMediaItems(fromIndex, toIndex, newIndex)
+        shuffleController.onItemsMoved(fromIndex, toIndex, newIndex)
         afterQueueEdit { it.moveMediaItems(fromIndex, toIndex, newIndex) }
     }
 
@@ -1418,12 +1464,14 @@ class YumaDualDeckPlayer private constructor(
 
     override fun replaceMediaItems(fromIndex: Int, toIndex: Int, mediaItems: List<MediaItem>) {
         forwardingPlayer.replaceMediaItems(fromIndex, toIndex, mediaItems)
+        shuffleController.onItemsReplaced(fromIndex, toIndex, mediaItems.size)
         afterQueueEdit { it.replaceMediaItems(fromIndex, toIndex, mediaItems) }
     }
 
     override fun clearMediaItems() {
         beforeSeek()
         forwardingPlayer.clearMediaItems()
+        shuffleController.onCleared()
         releaseStandby()
         albumQueueKey = null
     }
@@ -1448,13 +1496,18 @@ class YumaDualDeckPlayer private constructor(
         forwardingPlayer.repeatMode = repeatMode
     }
 
+    override fun getShuffleModeEnabled(): Boolean = shuffleController.enabled
+
     override fun setShuffleModeEnabled(shuffleModeEnabled: Boolean) {
-        standbyDeck.player.shuffleModeEnabled = shuffleModeEnabled
-        // From the song playing: everything else, before it in the list or after, is still to come.
-        if (shuffleModeEnabled) activeDeck.player.shuffleFromCurrent()
-        forwardingPlayer.shuffleModeEnabled = shuffleModeEnabled
-        // The prepared standby was cued for the old next track; let the scheduler pick again.
-        if (!isCrossfading) releaseStandby()
+        if (shuffleModeEnabled == shuffleController.enabled) return
+        if (isCrossfading) cancelCrossfade() else releaseStandby()
+        if (!shuffleController.setEnabled(activeDeck.player, shuffleModeEnabled)) return
+        albumQueueKey = null
+        val events = FlagSet.Builder().add(Player.EVENT_SHUFFLE_MODE_ENABLED_CHANGED).build()
+        externalListeners.forEach {
+            it.onShuffleModeEnabledChanged(shuffleModeEnabled)
+            it.onEvents(this, Player.Events(events))
+        }
     }
 
     override fun stop() {
