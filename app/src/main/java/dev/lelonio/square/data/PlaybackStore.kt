@@ -27,10 +27,7 @@ data class SavedPlayback(
     /** What the player shows as the source: "Playlist · Estate 2025". */
     val contextLabel: String = "",
     val smartShuffle: Boolean = false,
-    /**
-     * Shuffle on, for a queue saved off the Media3 timeline, which has no
-     * [shuffleOrder] to imply it. The order itself is drawn again on restore.
-     */
+    /** Shuffle on, for a queue saved off the Media3 timeline before that kept a [shuffleOrder]. */
     val shuffleMode: Boolean = false,
 )
 
@@ -46,32 +43,27 @@ class PlaybackStore(context: Context) {
     private val prefs = context.applicationContext
         .getSharedPreferences(FILE_NAME, Context.MODE_PRIVATE)
 
+    /** Apart from the queue, so that the tick that moves it does not write the queue again. */
+    private val place = context.applicationContext
+        .getSharedPreferences(PLACE_FILE_NAME, Context.MODE_PRIVATE)
+
     private val json = Json { ignoreUnknownKeys = true }
+
+    /** The queue on disk, without the place in it. */
+    private var written: SavedPlayback? = null
 
     fun save(state: SavedPlayback) {
         if (state.tracks.isEmpty()) {
             clear()
             return
         }
-        // Trimmed: a queue can be hundreds of tracks, and writing all of them a
-        // few times a minute is a lot of I/O for something only the first screen
-        // of which is ever seen again.
-        // Trimming a shuffled queue would invalidate the permutation, so the
-        // cap only applies when there is no order to keep consistent.
-        val trimmed = if (state.shuffleOrder != null || state.tracks.size <= MAX_TRACKS) {
-            state
-        } else {
-            // A window around the song playing, not the first MAX_TRACKS: past
-            // that, the index was clamped and a restart resumed the wrong song.
-            val start = (state.index - MAX_TRACKS / 2).coerceIn(0, state.tracks.size - MAX_TRACKS)
-            state.copy(
-                tracks = state.tracks.subList(start, start + MAX_TRACKS),
-                index = state.index - start,
-            )
-        }
-        prefs.edit()
-            .putString(KEY_STATE, json.encodeToString(SavedPlayback.serializer(), trimmed))
-            .apply()
+        place.edit().putInt(KEY_INDEX, state.index).putLong(KEY_POSITION, state.positionMs).apply()
+        // The whole queue, however long, but only when it changed: it was cut to 200
+        // tracks to keep a write every few seconds small, and a longer one came back cut.
+        val queue = state.copy(index = 0, positionMs = 0)
+        if (queue == written) return
+        written = queue
+        prefs.edit().putString(KEY_STATE, json.encodeToString(SavedPlayback.serializer(), state)).apply()
     }
 
     fun load(): SavedPlayback? {
@@ -79,13 +71,22 @@ class PlaybackStore(context: Context) {
         return runCatching { json.decodeFromString(SavedPlayback.serializer(), raw) }
             .getOrNull()
             ?.takeIf { it.tracks.isNotEmpty() }
+            ?.let {
+                it.copy(index = place.getInt(KEY_INDEX, it.index), positionMs = place.getLong(KEY_POSITION, it.positionMs))
+            }
     }
 
-    fun clear() = prefs.edit().remove(KEY_STATE).apply()
+    fun clear() {
+        written = null
+        prefs.edit().remove(KEY_STATE).apply()
+        place.edit().clear().apply()
+    }
 
     private companion object {
         const val FILE_NAME = "square_playback"
+        const val PLACE_FILE_NAME = "square_playback_place"
         const val KEY_STATE = "state"
-        const val MAX_TRACKS = 200
+        const val KEY_INDEX = "index"
+        const val KEY_POSITION = "position"
     }
 }

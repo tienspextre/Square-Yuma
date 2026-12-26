@@ -7,6 +7,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import dev.lelonio.square.playback.ExoShuffleController
+import dev.lelonio.square.playback.KeepsShuffle
 import dev.lelonio.square.playback.ShuffleOrders.queueInsertAt
 import java.util.concurrent.CopyOnWriteArraySet
 
@@ -17,7 +18,7 @@ class SkipFadePlayer(
     private val fades: YouTubeFadeController,
     /** Zero while the listener has the setting off; see PreferencesStore. */
     private val fadeMs: () -> Int,
-) : ForwardingPlayer(player) {
+) : ForwardingPlayer(player), KeepsShuffle {
 
     private val shuffleController = ExoShuffleController()
     private val externalListeners = CopyOnWriteArraySet<Player.Listener>()
@@ -141,7 +142,8 @@ class SkipFadePlayer(
         startIndex: Int,
         startPositionMs: Long,
     ) = changing {
-        val (items, start) = shuffleController.prepareSetMediaItems(mediaItems, startIndex)
+        val (items, start) = if (shuffleController.holds(this, mediaItems)) mediaItems to startIndex
+        else shuffleController.prepareSetMediaItems(mediaItems, startIndex)
         super.setMediaItems(items.toMutableList(), start, startPositionMs)
     }
 
@@ -151,14 +153,24 @@ class SkipFadePlayer(
         if (shuffleModeEnabled == shuffleController.enabled) return
         val target = exo
         if (target != null) {
-            if (!shuffleController.setEnabled(target, shuffleModeEnabled)) return
-            val events = FlagSet.Builder().add(Player.EVENT_SHUFFLE_MODE_ENABLED_CHANGED).build()
-            externalListeners.forEach {
-                it.onShuffleModeEnabledChanged(shuffleModeEnabled)
-                it.onEvents(this, Player.Events(events))
-            }
+            if (shuffleController.setEnabled(target, shuffleModeEnabled)) shuffleChanged()
         } else {
             super.setShuffleModeEnabled(shuffleModeEnabled)
+        }
+    }
+
+    override val unshuffledOrder: List<Int>? get() = shuffleController.unshuffled()
+
+    override fun restoreShuffle(order: List<Int>) {
+        shuffleController.restore(order)
+        shuffleChanged()
+    }
+
+    private fun shuffleChanged() {
+        val events = FlagSet.Builder().add(Player.EVENT_SHUFFLE_MODE_ENABLED_CHANGED).build()
+        externalListeners.forEach {
+            it.onShuffleModeEnabledChanged(shuffleController.enabled)
+            it.onEvents(this, Player.Events(events))
         }
     }
 

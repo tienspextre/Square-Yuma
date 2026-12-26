@@ -1908,9 +1908,7 @@ class PlaybackService : MediaLibraryService() {
 
     private fun savePlayback() {
         // A backend with no PlayQueue behind it — the YouTube one — is saved off
-        // the Media3 timeline instead. That loses the pre-shuffle order, which
-        // only librespot's queue knows, so a shuffled queue comes back in the
-        // order it was actually playing rather than the order it was built in.
+        // the Media3 timeline instead.
         val queue = queue ?: return saveTimeline()
         if (queue.items.isEmpty()) {
             playbackStore.clear()
@@ -1966,10 +1964,11 @@ class PlaybackService : MediaLibraryService() {
         val currentTrack = tracks.getOrNull(player.currentMediaItemIndex)
         if (currentTrack != null && currentTrack.name.isBlank()) return
         val extras = player.currentMediaItem?.mediaMetadata?.extras
+        val unshuffled = (player as? KeepsShuffle)?.unshuffledOrder?.takeIf { it.size == count }
         playbackStore.save(
             SavedPlayback(
-                tracks = tracks,
-                shuffleOrder = null,
+                tracks = unshuffled?.map(tracks::get) ?: tracks,
+                shuffleOrder = unshuffled?.let { own -> own.indices.sortedBy(own::get) },
                 shuffleMode = player.shuffleModeEnabled,
                 index = player.currentMediaItemIndex,
                 positionMs = player.currentPosition.coerceAtLeast(0),
@@ -2013,8 +2012,9 @@ class PlaybackService : MediaLibraryService() {
             }
         ) return
 
+        val order = saved.shuffleOrder?.takeIf { it.sorted() == saved.tracks.indices.toList() }
         player.setMediaItems(
-            saved.tracks.map { track ->
+            (order?.map(saved.tracks::get) ?: saved.tracks).map { track ->
                 androidx.media3.common.MediaItem.Builder()
                     .setMediaId(track.uri)
                     .setUri(track.uri)
@@ -2068,8 +2068,12 @@ class PlaybackService : MediaLibraryService() {
             saved.positionMs,
         )
         player.repeatMode = saved.repeatMode
-        // ponytail: the mode comes back, not the exact order; the engine redraws it from the current song.
-        if ((playerKind == PlayerKind.LOCAL || playerKind == PlayerKind.YOUTUBE) && saved.shuffleMode) {
+        // The order it was playing in, not a new draw: the song playing came back with a queue
+        // around it nobody had seen. Saves from before the order was kept have only the mode.
+        val shuffled = player as? KeepsShuffle
+        if (order != null && shuffled != null) {
+            shuffled.restoreShuffle(order)
+        } else if ((playerKind == PlayerKind.LOCAL || playerKind == PlayerKind.YOUTUBE) && saved.shuffleMode) {
             player.shuffleModeEnabled = true
         }
         player.prepare()

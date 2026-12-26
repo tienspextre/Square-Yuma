@@ -41,6 +41,32 @@ class ExoShuffleControllerTest {
     }
 
     @Test
+    fun aShuffledQueueComesBackInTheOrderItWasPlaying() {
+        val before = ExoShuffleController()
+        val own = (0 until 12).map { "track:$it" }
+        before.planSetMediaItems(own.size, 5)
+        var playing = before.planToggle(true, 5, own.size, { false }, Random(3))!!.first.map(own::get)
+        // One queued by hand since, right after the song playing.
+        before.planAddAfter(1, 1, 0, 13, allQueued = true, isQueuedAt = { false })
+        playing = playing.take(1) + "queued" + playing.drop(1)
+
+        // What PlaybackService saves: the queue's own order, and each playing item's place in it.
+        val unshuffled = before.unshuffled()!!
+        val saved = unshuffled.map(playing::get)
+        val order = unshuffled.indices.sortedBy(unshuffled::get)
+
+        // And puts back.
+        val after = ExoShuffleController()
+        val loaded = order.map(saved::get)
+        assertEquals(playing, loaded)
+        after.planSetMediaItems(loaded.size, 0)
+        after.restore(order)
+        assertTrue(after.enabled)
+        assertEquals(saved, after.planToggle(false, 0, loaded.size, { false })!!.first.map(loaded::get))
+        assertEquals(own.toMutableList().apply { add(6, "queued") }, saved)
+    }
+
+    @Test
     fun planSetMediaItemsWhileAlreadyEnabledStartsChosenTrackAtZero() {
         val ctrl = ExoShuffleController()
         assertNotNull(ctrl.planToggle(true, 0, 0, { false }))

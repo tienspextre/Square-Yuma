@@ -22,6 +22,7 @@ import dev.lelonio.square.playback.AutomixStateHolder
 import dev.lelonio.square.playback.BungeeAudioProcessor
 import dev.lelonio.square.playback.BungeeProcessorChain
 import dev.lelonio.square.playback.ExoShuffleController
+import dev.lelonio.square.playback.KeepsShuffle
 import dev.lelonio.square.playback.ShuffleOrders
 import dev.lelonio.square.playback.ShuffleOrders.queueInsertAt
 import java.util.concurrent.CopyOnWriteArraySet
@@ -67,7 +68,7 @@ class YumaDualDeckPlayer private constructor(
     val bungeeA: BungeeAudioProcessor,
     val bungeeB: BungeeAudioProcessor,
     val forwardingPlayer: DualForwardingPlayer,
-) : Player by forwardingPlayer {
+) : Player by forwardingPlayer, KeepsShuffle {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val hardwareEffectsManager = HardwareAudioEffectsManager(host.context, scope)
@@ -1422,7 +1423,8 @@ class YumaDualDeckPlayer private constructor(
     override fun setMediaItems(mediaItems: List<MediaItem>, startIndex: Int, startPositionMs: Long) {
         albumQueueKey = null
         beforeSeek()
-        val (items, start) = shuffleController.prepareSetMediaItems(mediaItems, startIndex)
+        val (items, start) = if (shuffleController.holds(activeDeck.player, mediaItems)) mediaItems to startIndex
+        else shuffleController.prepareSetMediaItems(mediaItems, startIndex)
         forwardingPlayer.setMediaItems(items, start, startPositionMs)
         triggerAnalysisForCurrentAndNext()
     }
@@ -1502,10 +1504,21 @@ class YumaDualDeckPlayer private constructor(
         if (shuffleModeEnabled == shuffleController.enabled) return
         if (isCrossfading) cancelCrossfade() else releaseStandby()
         if (!shuffleController.setEnabled(activeDeck.player, shuffleModeEnabled)) return
+        shuffleChanged()
+    }
+
+    override val unshuffledOrder: List<Int>? get() = shuffleController.unshuffled()
+
+    override fun restoreShuffle(order: List<Int>) {
+        shuffleController.restore(order)
+        shuffleChanged()
+    }
+
+    private fun shuffleChanged() {
         albumQueueKey = null
         val events = FlagSet.Builder().add(Player.EVENT_SHUFFLE_MODE_ENABLED_CHANGED).build()
         externalListeners.forEach {
-            it.onShuffleModeEnabledChanged(shuffleModeEnabled)
+            it.onShuffleModeEnabledChanged(shuffleController.enabled)
             it.onEvents(this, Player.Events(events))
         }
     }

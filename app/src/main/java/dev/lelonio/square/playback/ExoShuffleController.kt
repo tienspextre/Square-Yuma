@@ -3,9 +3,19 @@ package dev.lelonio.square.playback
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import kotlin.random.Random
+
+/** A player whose shuffled queue can be saved and put back as it was, not drawn again. */
+interface KeepsShuffle {
+    /** The queue's own order as indices into the shuffled one, or null when not shuffled. */
+    val unshuffledOrder: List<Int>?
+
+    /** Shuffle on, for a queue just loaded already in its shuffled order; [order] is each item's place unshuffled. */
+    fun restoreShuffle(order: List<Int>)
+}
 
 /**
  * Physical-timeline shuffle controller for ExoPlayer-backed players.
@@ -65,6 +75,38 @@ internal class ExoShuffleController {
         return perm.map { mediaItems[it] } to newStart
     }
 
+    /**
+     * Whether [items] is the shuffled queue already loaded: a session resuming hands the player back
+     * its own queue, which is not a new one to shuffle.
+     */
+    fun holds(player: Player, items: List<MediaItem>): Boolean =
+        enabled && entries.size == items.size && player.mediaItemCount == items.size &&
+            items.indices.all { player.getMediaItemAt(it).mediaId == items[it].mediaId }
+
+    /** See [KeepsShuffle.restoreShuffle]. */
+    fun restore(order: List<Int>) {
+        if (enabled || order.size != entries.size) return
+        enabled = true
+        unshuffledOrder = order.indices.sortedBy { order[it] }.map { entries[it] }
+    }
+
+    /** See [KeepsShuffle.unshuffledOrder]. */
+    fun unshuffled(): List<Int>? {
+        val saved = unshuffledOrder ?: return null
+        val indexById = HashMap<Long, Int>(entries.size)
+        entries.forEachIndexed { idx, id -> indexById[id] = idx }
+        val known = saved.toHashSet()
+        val result = ArrayList<Int>(entries.size)
+        saved.forEach { id -> indexById[id]?.let(result::add) }
+        entries.forEachIndexed { idx, id ->
+            if (id in known) return@forEachIndexed
+            val beforeIdx = idx - 1
+            val insertAt = if (beforeIdx < 0) 0 else (result.indexOf(beforeIdx) + 1).coerceIn(0, result.size)
+            result.add(insertAt, idx)
+        }
+        return result
+    }
+
     fun planToggle(
         newEnabled: Boolean,
         currentIndex: Int,
@@ -110,24 +152,8 @@ internal class ExoShuffleController {
             }
             newCur = 0
         } else {
-            val saved = unshuffledOrder
+            perm = unshuffled() ?: (0 until count).toList()
             unshuffledOrder = null
-            if (saved == null) {
-                perm = (0 until count).toList()
-            } else {
-                val indexById = HashMap<Long, Int>(count)
-                entries.forEachIndexed { idx, id -> indexById[id] = idx }
-                val known = saved.toHashSet()
-                val result = ArrayList<Int>(count)
-                saved.forEach { id -> indexById[id]?.let(result::add) }
-                entries.forEachIndexed { idx, id ->
-                    if (id in known) return@forEachIndexed
-                    val beforeIdx = idx - 1
-                    val insertAt = if (beforeIdx < 0) 0 else (result.indexOf(beforeIdx) + 1).coerceIn(0, result.size)
-                    result.add(insertAt, idx)
-                }
-                perm = result
-            }
             newCur = perm.indexOf(cur).coerceAtLeast(0)
         }
 
