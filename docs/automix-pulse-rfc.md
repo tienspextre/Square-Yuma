@@ -36,14 +36,14 @@ Bungee, and the DJ filter.
 | CUE-DETR candidates, `choose_cue` | `pulse/CuePlanner.kt` | Candidates are `mixOutCandidates`/`mixInCandidates` + phrase boundaries, snapped to `beats`. Outgoing: latest in [0.55·dur, dur−4 s]. Incoming: earliest ≤ min(0.35·dur, 75 s). |
 | `outgoing_rhythm_timing` | `CuePlanner.outgoing` | Vocal ref = P75 of per-beat vocal dB over the 32 beats before the cue, quiet = max(−42, ref−18). End = first quiet beat within +32 beats, +`POST_VOCAL_HANDOFF_PULSES` (4); start = end − 32. `cuePulse` = beat of the last sustained vocal frame, clipped to [16, 28]; 16 with no vocal. |
 | `refine_incoming_cue` | `CuePlanner.incoming` | Score = after + 0.65·min(rise, 12) over 8 beats of `rhythmDb`; strong if after ≥ P90 − 10; taken if it gains ≥ 3 dB or the original cue is weak. |
-| `build_tempo_map` | `PulsePlanner.tempoMaps` | Square-Yuma inverts it: the incoming keeps its own tempo. The outgoing eases from 1.0 to the incoming's pulse over one bar (clamped 1–3 s, 16 segments) right before the lock, its 33 beats are pinned onto the incoming's, then it holds that pulse as the fill. |
+| `build_tempo_map` | `PulsePlanner.tempoMaps` | Square-Yuma inverts it: the incoming keeps its own tempo. The outgoing plays at its own tempo until 3 s before the cue beat (`cuePulse`, where the listener starts to hear the new song), eases to the incoming's pulse by the cue (16 segments), has its beats pinned onto the incoming's from there, then holds that pulse as the fill. The incoming is silent until the bend starts: before it the two beats would clash. |
 | `build_outgoing_fill_tempo_map` | (same map) | The outgoing map's last segment holds the lock's last-bar rate for 30 s. |
 | `detect_vocal_handoff` | `pulse/VocalPlanner.outgoingFade` | Outgoing vocal fades only after the last sustained active frame, over 0.5 bar. |
 | `detect_next_vocal_line_start` | `VocalPlanner.nextLineStart` | 50 ms frames from release end − 3 s to + 30 s, quiet = max(−42, P75 − 15); gap ≥ 0.04 s then ≥ 0.75 s active (one dropout allowed); 25 ms high-res pass when the wait exceeds 1.5 s. |
 | `plan_incoming_vocal_reveal` | `VocalPlanner.twoStage` | lead = min(wait, clip(0.55 + 0.65·wait, 0.55, 1.60)); line gain 0.32–0.52; tail = clip(0.45 + 0.25·wait, 0.45, 0.80). |
 | `plan_cue_synchronous_vocal_entry` | `VocalPlanner.cueSync` | Onset within ±0.40 s of the cue, ≤ 1 active frame in the 0.25 s before, rise ≥ 10 dB, outgoing vocal quiet, cue ≥ 45 % of the transition, rate 0.82–1.18. Fill off in this mode. |
 | `build_instrumental_bus`, `suppress_local_vocal_projection` | `DjFilterAudioProcessor` M/S vocal duck | Mid channel 300–3400 Hz attenuated, Side and the low/high bands kept. |
-| stem gains on the bars axis | `pulse/MixAutomation.kt` | Same bar ranges (`cue_bar = cuePulse/4`, bed/rhythm ends, tail start). Stems map onto bands: bass → low, drums → low+high, other → mid, vocals → M/S duck. 320 Hz bed / 170 Hz drums high-pass reveal on the incoming; 3.6 kHz "dark" low-pass on the outgoing. |
+| stem gains on the bars axis | `pulse/MixAutomation.kt` | Same bar ranges (`cue_bar = cuePulse/4`, bed/rhythm ends, tail start). Stems map onto bands: bass → low, drums → low+high, other → mid, vocals → M/S duck. The incoming comes in over the bend: body from its start, highs from its half, 170 Hz high-pass until the cue; 3.6 kHz "dark" low-pass on the outgoing. |
 | `OUTGOING_FILL*` | `MixAutomation.fill` | Level = clip(rmsIn/rmsOut · 10^(−6/20), 0.28, 0.65), floor applied to every outgoing gain during the lock, then the fill runs after handoff until the outgoing vocal fade ends. |
 | `smooth_loudness_control` | `pulse/LoudnessControl.kt` | Predicted from `rmsDb` + the gain plan: correction = clip(target/predicted, −3 dB, +5 dB), smoothed (σ ≈ 0.2 s), tapered over 0.5 s at both ends; applied through deck volume. |
 | `drum_grid_qa`, `beat_alignment_qa` | `pulse/GridQa.kt` | Per side: `drumOnsets` in the transition vs the subdivided grid, pass if p90 \|phase\| ≤ 0.32·pulse. Pair: \|median relative phase\| ≤ 0.12·pulse after the tempo map; local rates within [0.82, 1.25] and monotonic. **Fail ⇒ reject** the beat-match (automix-engine only reports) and fall back to FILTER_SWEEP (grid confidence ≥ 0.2) or EQUAL_POWER. |
@@ -91,7 +91,10 @@ Per deck, Media3 chain: `Vocal(karaoke) → Bungee → EQ → DjFilter`.
 - **Bungee** carries a `TempoMap` keyed on the deck's source frame (position from
   `onFlush.positionOffsetUs`). Each block runs at `rate(sourceFrame) × userSpeed`. The chain's
   `getMediaDuration` integrates actual frames in/out, so the deck clock, seek bar and lyrics stay
-  true. Returning to 1.0 still flushes the stretcher's held latency from history.
+  true. Returning to 1.0 still flushes the stretcher's held latency from history. Coming on
+  mid-song, it is primed with the audio just played and starts where that left off (a fresh one
+  opens with 0.22 s of silence); with a map set, 0.15 s is read ahead a little per packet first,
+  so the sink never waits for it. The engine therefore sets the map well before the bend.
 - **DjFilter** becomes a virtual stem bus: LR4 crossovers at 250 Hz and 5 kHz give low/mid/high
   bands with their own gains; a Mid/Side stage ducks the Mid channel's 300–3400 Hz for
   instrumental-first; the high-pass (320 Hz bed / 170 Hz drums) and the 3.6 kHz low-pass stay.
@@ -100,14 +103,13 @@ Per deck, Media3 chain: `Vocal(karaoke) → Bungee → EQ → DjFilter`.
 ## 6. Engine state machine (YumaDualDeckPlayer, Pulse branch)
 
 ```
-IDLE ─(both analysed, plan ready)→ PREPARED ─(out reaches outBeats[0])→ LOCK
-LOCK: 32 pulses. Progress = outgoing position mapped onto bars via outBeats (not wall clock).
+IDLE ─(both analysed, plan ready)→ PREPARED ─(out reaches the bend, 3 s before the cue)→ LOCK
+LOCK: to pulse 32. Progress = outgoing position mapped onto bars via outBeats (not wall clock).
       Outgoing plays outTempo, incoming at its own tempo; band gains/filters from MixAutomation; drift measured every
       500 ms and corrected by shifting the schedule, never via playbackParameters.
 LOCK ─(outBeats[32])→ HANDOFF: forwarding player attaches the incoming deck (UI, session,
       queue follow it).
-TAIL: incoming in tempo release (6.48 s) + vocal reveal; outgoing continues as fill on
-      outFillTempo until the outgoing vocal fade / fill end, then stops.
+TAIL: vocal reveal on the incoming (6.48 s); outgoing continues as fill at its tempo until the outgoing vocal fade / fill end, then stops.
 TAIL → IDLE.  Seek, skip, queue edit, sleep timer, pause beyond a stall → cancel, both decks
       reset (tail included).
 ```

@@ -50,12 +50,13 @@ class PulsePlannerTest {
         // The incoming cue beat lands on pulse cuePulse, every one of the 33 beats pinned.
         assertEquals(nearestBeatMs(inc, 16.0), plan.inBeats[plan.cuePulse], 1e-6)
         val map = plan.outTempo!!
-        // Incoming beats stay where they are (its own tempo); outgoing beats are pinned onto them.
-        for (i in 0..32) assertEquals(plan.inBeats[i], map.targetAt(plan.outBeats[i]), 1e-6)
-        assertEquals(124.0 / 120.0, map.rateAt(plan.outBeats[10]), 1e-6)
-        // The outgoing eases in from 1.0 over one bar (4 × 500 ms = 2 s) right before the lock.
+        // Incoming beats stay where they are (its own tempo); from the cue the outgoing's are pinned onto them.
+        for (i in 16..32) assertEquals(plan.inBeats[i], map.targetAt(plan.outBeats[i]), 1e-6)
+        assertEquals(124.0 / 120.0, map.rateAt(plan.outBeats[20]), 1e-6)
+        // The outgoing keeps its own tempo until 3 s before the cue, then eases over.
         val rampStart = map.sourceMs.first()
-        assertEquals(2000.0, plan.inBeats.first() - map.targetMs.first(), 1e-6)
+        assertEquals(3000.0, plan.inBeats[16] - map.targetMs.first(), 1e-6)
+        assertEquals(3000.0, plan.outBeats[16] - rampStart, 100.0)
         assertEquals(1.0, map.rateAt(rampStart - 1.0), 1e-9)
         assertTrue(map.rateAt(rampStart + 1.0) < 1.01)
         // Past the lock it holds the incoming's tempo for the fill.
@@ -105,6 +106,19 @@ class PulsePlannerTest {
         assertEquals(1f, MixAutomation.outgoing(plan, 0.0, 0.0).low, 1e-6f)
         assertEquals(0f, MixAutomation.outgoing(plan, cue + 0.6, 0.0).low, 1e-6f)
         assertTrue(plan.loudnessDb.all { it in PulsePlanner.LOUDNESS_MIN_DB..PulsePlanner.LOUDNESS_MAX_DB })
+    }
+
+    @Test
+    fun nothingOfTheIncomingBeforeTheTempoBends() {
+        val plan = PulsePlanner.plan(outgoing, side(240.0, 124.0, { false }, inCues = listOf(16.0)), "p")!!
+        val entry = MixAutomation.entryBar(plan)
+        assertEquals(3000.0, (MixAutomation.cueBar(plan) - entry) * 4 * 500.0, 100.0)
+        val before = MixAutomation.incoming(plan, entry, 0.0)
+        assertEquals(0f, before.low + before.mid + before.high, 1e-6f)
+        assertEquals(1f, MixAutomation.incoming(plan, MixAutomation.cueBar(plan), 0.0).mid, 1e-6f)
+        assertEquals(StemMix.FULL, MixAutomation.outgoing(plan, entry, 0.0))
+        for (i in 0..(entry * 4).toInt()) assertEquals(0.0, plan.loudnessDb[i], 0.0)
+        assertTrue(plan.loudnessDb.drop((entry * 4).toInt() + 1).any { it != 0.0 })
     }
 
     @Test

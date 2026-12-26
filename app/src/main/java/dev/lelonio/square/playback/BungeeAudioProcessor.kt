@@ -82,7 +82,27 @@ class BungeeAudioProcessor : BaseAudioProcessor() {
     override fun onFlush(streamMetadata: AudioProcessor.StreamMetadata) {
         sourceFrame = streamMetadata.positionOffsetUs * inputAudioFormat.sampleRate.coerceAtLeast(1) / 1_000_000L
         playout.reset()
+        // Not run out first, so a jump: what was heard before it says nothing about what comes next.
+        if (!stretched) {
+            held = 0.0
+            if (!ranOut) historyFrames = 0
+        }
+        ranOut = false
         onFlush()
+    }
+
+    /** The sink let everything through before the flush: a new speed, or the next song. */
+    private var ranOut = false
+
+    override fun onQueueEndOfStream() {
+        ranOut = true
+        val frames = held.toInt()
+        if (stretched || frames == 0) return
+        val out = replaceOutputBuffer(frames * frameBytes)
+        copyHistory(frames, frames, out)
+        out.flip()
+        held = 0.0
+        playout.add(frames.toLong(), frames.toLong(), 1f)
     }
 
     override fun onFlush() {
@@ -105,6 +125,7 @@ class BungeeAudioProcessor : BaseAudioProcessor() {
         stretcher?.release()
         stretcher = null
         stretched = false
+        held = 0.0
         historyFrames = 0
         failureReported = false
         sourceFrame = 0L
@@ -118,38 +139,50 @@ class BungeeAudioProcessor : BaseAudioProcessor() {
         val fb = frameBytes
         val inFrames = size / fb
         val map = schedule
+        // The rate of what is about to be heard, which is what the stretcher holds, not what goes in.
         val rate = if (map == null) 1f
-        else map.rateAt(sourceFrame * 1000.0 / inputAudioFormat.sampleRate).toFloat()
+        else map.rateAt((sourceFrame - held) * 1000.0 / inputAudioFormat.sampleRate).toFloat()
         val speed = this.speed * rate * (if (map != null) trim else 1f)
         sourceFrame += inFrames
         if (map != null) playout.scheduled = true
 
         // Nothing to do at rest, and doing nothing is worth the check: this
-        // runs on the audio thread for every packet of every track.
-        if (speed == 1f && pitch == 1f) {
-            val held = stretcher?.takeIf { stretched }?.latencyFrames() ?: 0
-            if (stretcher != null) {
-                // Back to speed one: the stretcher still holds what went in and was not
-                // heard yet. Dropping it skipped that much of the song, the stumble at the
-                // end of a tempo-matched mix; it is played from the history instead.
-                stretcher?.release()
-                stretcher = null
-                stretched = false
+        // runs on the audio thread for every packet of every track. A mix that
+        // passes through 1.0 stays in the stretcher rather than hopping out and in.
+        if (speed == 1f && pitch == 1f && !(map != null && stretched)) {
+            // Back to speed one: the stretcher still holds what went in and was not
+            // heard yet. Dropping it skipped that much of the song, the stumble at the
+            // end of a tempo-matched mix; it is played from the history instead.
+            stretcher?.release()
+            stretcher = null
+            stretched = false
+            remember(inputBuffer, size)
+            val had = minOf(held.toInt(), historyFrames - inFrames).coerceAtLeast(0)
+            // With a mix ahead, fall behind the input a little per packet: the stretcher needs
+            // that much of the song in hand before it can say anything, and asking the sink to
+            // wait for all of it at once is a gap.
+            val keep = if (map == null || historyFrames == 0 || inFrames > HISTORY_FRAMES / 2) 0
+            else minOf(had + inFrames / 4, (inputAudioFormat.sampleRate * READ_AHEAD_S).toInt(), HISTORY_FRAMES / 2)
+            held = keep.toDouble()
+            val outFrames = had + inFrames - keep
+            val out = replaceOutputBuffer(outFrames * fb)
+            if (had == 0 && keep == 0) {
+                out.put(inputBuffer)
+            } else {
+                copyHistory(had + inFrames, outFrames, out)
+                inputBuffer.position(inputBuffer.limit())
             }
-            val heldBytes = minOf(held, historyFrames) * frameBytes
-            val out = replaceOutputBuffer(heldBytes + size)
-            if (heldBytes > 0) copyHistoryTail(heldBytes, out)
-            out.put(inputBuffer).flip()
-            historyFrames = 0
-            playout.add(inFrames.toLong(), (heldBytes + size).toLong() / fb, speed)
+            out.flip()
+            playout.add(outFrames.toLong(), outFrames.toLong(), 1f)
             return
         }
 
-        val frames = size / (inputAudioFormat.channelCount * BYTES_PER_SAMPLE)
-        val stretcher = stretcher(frames)
+        val stretcher = stretcher(inFrames)
+        val comingOn = !stretched
+        val unheard = if (comingOn) held else 0.0
+        if (comingOn && stretcher != null) prime(stretcher)
         remember(inputBuffer, size)
         val produced = stretcher?.process(inputBuffer, size, speed, pitch)
-        if (produced != null) stretched = true
         if (produced == null) {
             if (!failureReported) {
                 failureReported = true
@@ -163,8 +196,40 @@ class BungeeAudioProcessor : BaseAudioProcessor() {
             return
         }
 
-        playout.add(inFrames.toLong(), produced.remaining().toLong() / fb, speed)
-        replaceOutputBuffer(produced.remaining()).put(produced).flip()
+        stretched = true
+        held = stretcher.latencyFrames().toDouble()
+        val made = produced.remaining() / fb
+        // Its first output lies before what is due next: the window's silence, or, primed,
+        // what was already played. Skipped, so the song goes straight on.
+        if (comingOn) skip = held + made * speed - inFrames - unheard
+        val drop = Math.round(skip / speed).toInt().coerceIn(0, made)
+        skip -= drop * speed
+        produced.position(drop * fb)
+        val kept = made - drop
+        playout.add(if (drop > 0) (kept * speed).toLong() else inFrames.toLong(), kept.toLong(), speed)
+        if (kept > 0) replaceOutputBuffer(kept * fb).put(produced).flip()
+    }
+
+    /** Song frames taken in and not put out yet: the stretcher's window, or the read-ahead before a mix. */
+    private var held = 0.0
+
+    /** Song frames of its output still to drop after it came on. */
+    private var skip = 0.0
+
+    /**
+     * Gives a stretcher coming on mid-song the audio just played, to fill its window with. At speed
+     * one, so its phases are still the song's own where it takes over, and the join has no click.
+     */
+    private fun prime(stretcher: Stretcher) {
+        var left = historyFrames
+        while (left > 0) {
+            val n = minOf(left, maxFrames)
+            val past = ByteBuffer.allocate(n * frameBytes)
+            copyHistory(left, n, past)
+            past.flip()
+            stretcher.process(past, past.remaining(), 1f, pitch)
+            left -= n
+        }
     }
 
     /** One stretcher per format, sized for the largest packet seen so far. */
@@ -179,6 +244,7 @@ class BungeeAudioProcessor : BaseAudioProcessor() {
         }
 
         existing?.release()
+        stretched = false
         maxFrames = maxOf(frames, maxFrames, MIN_PACKET_FRAMES)
         builtForRate = rate
         builtForChannels = channels
@@ -209,10 +275,11 @@ class BungeeAudioProcessor : BaseAudioProcessor() {
         historyFrames = minOf(HISTORY_FRAMES, historyFrames + size / fb)
     }
 
-    private fun copyHistoryTail(bytes: Int, out: ByteBuffer) {
+    /** [frames] of the history, starting [back] frames before its end. */
+    private fun copyHistory(back: Int, frames: Int, out: ByteBuffer) {
         val cap = frameBytes * HISTORY_FRAMES
-        var start = (historyEnd - bytes + cap) % cap
-        var left = bytes
+        var start = (historyEnd - back * frameBytes + cap) % cap
+        var left = frames * frameBytes
         while (left > 0) {
             val n = minOf(left, cap - start)
             out.put(history, start, n)
@@ -236,7 +303,10 @@ class BungeeAudioProcessor : BaseAudioProcessor() {
         const val MIN_PACKET_FRAMES = 8192
 
         /** Far more than Bungee's window holds back, at any rate this plays. */
-        const val HISTORY_FRAMES = 16384
+        const val HISTORY_FRAMES = 32768
+
+        /** Under what Bungee holds back at any sample rate (0.15 s at 32 kHz, 0.22 s at 44.1 kHz). */
+        const val READ_AHEAD_S = 0.15
         const val MAX_CHANNELS = 8
     }
 }

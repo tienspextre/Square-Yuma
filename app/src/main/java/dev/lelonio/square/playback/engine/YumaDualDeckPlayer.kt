@@ -201,6 +201,7 @@ class YumaDualDeckPlayer private constructor(
 
         // Pulse engine.
         private const val PULSE_PREPARE_MS = 8000L
+        private const val START_LEAD_MS = 300.0
         private const val TAIL_MAX_MS = 40_000L
         private const val TAIL_END_GUARD_MS = 80L
         private const val FALLBACK_SWEEP_BEATS = 16
@@ -545,8 +546,15 @@ class YumaDualDeckPlayer private constructor(
         isStandbyPrimed = true
     }
 
+    /** Takes back a tempo map handed over for a mix that is not going to happen. */
+    private fun disarmTempo() {
+        if (isCrossfading || pulseTail) return
+        for (b in listOf(bungeeA, bungeeB)) { b.schedule = null; b.trim = 1f }
+    }
+
     private fun releaseStandby() {
         endPulseTail()
+        disarmTempo()
         preparedStandbyIndex = C.INDEX_UNSET
         preparedStandbyMediaId = null
         isStandbyPrimed = false
@@ -622,12 +630,13 @@ class YumaDualDeckPlayer private constructor(
                 val defaultFadeMs = (crossfadeSec * 1000L).coerceAtLeast(3000L)
                 val pulse = if (automixEnabled && !AudioEffects.automixLegacy.value && outgoingAnalysis != null && incomingAnalysis != null) {
                     pulsePlan(outgoingAnalysis, incomingAnalysis, currentTrackId, nextTrackId, duration, nextMediaItem)
-                        ?.takeIf { currentPos <= it.outBeats.first() + 1000.0 }
+                        ?.takeIf { currentPos <= (it.outTempo?.sourceMs?.first() ?: it.outBeats.first()) + 1000.0 }
                 } else null
                 if (pulse != null && pulse.beatmatched) {
                     schedulePulse(pulse, nextIndex, nextMediaItem, outgoingAnalysis!!, incomingAnalysis!!, currentPos, currentTrackId)
                     continue
                 }
+                disarmTempo()
                 val pulseFallback = pulse?.let { fallbackPlan(it, defaultFadeMs) }
                 val pair = if (pulseFallback != null) pulseFallback else if (automixEnabled && outgoingAnalysis != null && incomingAnalysis != null) {
                     // Seeked past its exit: the one-sided planner re-anchors to where we are.
@@ -727,6 +736,10 @@ class YumaDualDeckPlayer private constructor(
     // playing as fill until the release and the vocal reveal are done.
     private var pulseTail = false
 
+    // From play to sound on this phone's output, measured off each mix for the next: the incoming
+    // starts that much early, so the trim is not left to pull it in audibly. 60 ms is a first guess.
+    private var startLagMs = 60.0
+
     private class PulseCache(val out: TrackAnalysisResult, val inc: TrackAnalysisResult, val durationMs: Long, val plan: PulsePlan?)
     private var pulseCache: PulseCache? = null
     private val reports by lazy { ReportStore.at(host.context.filesDir) }
@@ -782,10 +795,11 @@ class YumaDualDeckPlayer private constructor(
         plan: PulsePlan, nextIndex: Int, next: MediaItem,
         outA: TrackAnalysisResult, inA: TrackAnalysisResult, pos: Long, currentId: String,
     ) {
-        // The outgoing starts bending to the incoming's tempo a few bars before the lock.
-        val trigger = (plan.outTempo?.sourceMs?.first() ?: plan.outBeats.first()).roundToLong()
+        // The mix starts as the outgoing starts bending to the incoming's tempo, up to the cue.
+        val tempo = plan.outTempo ?: return
+        val trigger = (tempo.sourceMs.first() - START_LEAD_MS).roundToLong()
         val lockMs = (plan.outBeats.last() - trigger).roundToLong()
-        val cueIn = plan.inBeats.first().coerceAtLeast(0.0).roundToLong()
+        val cueIn = tempo.targetMs.first().coerceAtLeast(0.0).roundToLong()
         AutomixStateHolder.update {
             it.copy(
                 isEnabled = true,
@@ -803,6 +817,9 @@ class YumaDualDeckPlayer private constructor(
         }
         val remaining = trigger - pos
         if (remaining <= lockMs + PULSE_PREPARE_MS && preparedStandbyIndex != nextIndex) prepareStandby(nextIndex, cueIn)
+        // Handed over ahead of time: the stretcher works a sink's buffer ahead of what is heard,
+        // so a map set at the trigger came in part way up its own ramp, as a jump.
+        if (preparedStandbyIndex == nextIndex) bungeeOf(activeDeck).schedule = tempo
         if (remaining <= 0L) {
             startPulse(nextIndex, plan, cueIn)
         } else if (remaining <= 120L && preparedStandbyIndex == nextIndex) {
@@ -888,6 +905,7 @@ class YumaDualDeckPlayer private constructor(
             var lastNudge = 0L
             var stallStart: Long? = null
             var maxDrift = 0.0
+            var lagLearned = false
             // LOCK: progress is the outgoing song's own position on its beats, never wall time.
             while (isActive) {
                 val now = android.os.SystemClock.elapsedRealtime()
@@ -900,9 +918,10 @@ class YumaDualDeckPlayer private constructor(
                 }
                 val outPos = outgoing.player.currentPosition.toDouble()
                 if (!started) {
-                    if (outPos >= startAt - STRETCH_LATENCY_MS) {
+                    if (outPos >= startAt - startLagMs) {
                         incoming.player.playWhenReady = true
                         started = true
+                        lastNudge = now
                     }
                 } else {
                     incoming.player.playWhenReady = true
@@ -925,6 +944,8 @@ class YumaDualDeckPlayer private constructor(
                     // Incoming ahead: the outgoing catches up.
                     val err = inPos - outMap.targetAt(outPos)
                     maxDrift = maxOf(maxDrift, abs(err))
+                    if (!lagLearned && abs(err) <= PHASE_GIVE_UP_MS) startLagMs = (startLagMs - err).coerceIn(0.0, START_LEAD_MS)
+                    lagLearned = true
                     outB.trim = if (abs(err) < PHASE_TOLERANCE_MS || abs(err) > PHASE_GIVE_UP_MS) 1f
                     else (1.0 + err / NUDGE_HORIZON_MS).toFloat().coerceIn(1f - MAX_NUDGE, 1f + MAX_NUDGE)
                 }
@@ -1317,6 +1338,7 @@ class YumaDualDeckPlayer private constructor(
         lastTriggeredIndex = C.INDEX_UNSET
         lastTriggeredMediaId = null
         if (isCrossfading) cancelCrossfade()
+        disarmTempo()
         activeDeck.player.pauseAtEndOfMediaItems = false
     }
 

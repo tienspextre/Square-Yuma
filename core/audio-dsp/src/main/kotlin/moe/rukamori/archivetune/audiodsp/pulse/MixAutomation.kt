@@ -18,7 +18,6 @@ data class StemMix(
 
 /** Stem gain curves on the bars axis (0..8 over the 32-pulse lock, past 8 the tail). */
 object MixAutomation {
-    const val BED_HIGH_PASS_HZ = 320f
     const val DRUMS_HIGH_PASS_HZ = 170f
     const val DARK_LOW_PASS_HZ = 3600f
     const val OPEN_LOW_PASS_HZ = 16000f
@@ -40,6 +39,13 @@ object MixAutomation {
     private fun lerp(a: Float, b: Float, p: Float) = a + (b - a) * p
 
     fun cueBar(plan: PulsePlan) = plan.cuePulse / PulseFeatures.PULSES_PER_BAR.toDouble()
+
+    /** Where the outgoing starts to bend its tempo, and the incoming to come in: before it the two beats clash. */
+    fun entryBar(plan: PulsePlan): Double {
+        val from = plan.outTempo?.sourceMs?.first() ?: return 0.0
+        val pulse = (plan.outBeats.last() - plan.outBeats.first()) / PulseFeatures.TRANSITION_PULSES
+        return maxOf(0.0, cueBar(plan) - (plan.outBeats[plan.cuePulse] - from) / pulse / PulseFeatures.PULSES_PER_BAR)
+    }
 
     /** [sourceMs] is the outgoing track position, for the fill's end past the lock. */
     fun outgoing(plan: PulsePlan, bars: Double, sourceMs: Double): StemMix {
@@ -79,17 +85,14 @@ object MixAutomation {
         // duck until its next sung line (up to ~30 s later), which kept its body hollow.
         val open = maxOf(planned, ramp(bars, LOCK_BARS, LOCK_BARS + 1))
         val vocal = lerp(VOCAL_DUCK_FLOOR, 1f, open)
-        val hp = when {
-            bars < cue - 2 -> BED_HIGH_PASS_HZ
-            bars < cue -> DRUMS_HIGH_PASS_HZ
-            else -> 0f
-        }
+        val entry = entryBar(plan)
         return StemMix(
             low = ramp(bars, cue, cue + SWAP_BARS),
-            mid = lerp(0.7f * ramp(bars, 0.0, cue - 1), 1f, ramp(bars, cue - 1, cue)),
-            high = ramp(bars, cue - 2, cue),
+            mid = ramp(bars, entry, cue),
+            // The drums wait for the second half of the bend: by then the beats are all but together.
+            high = ramp(bars, (entry + cue) / 2, cue),
             vocal = vocal,
-            highPassHz = hp,
+            highPassHz = if (bars < cue) DRUMS_HIGH_PASS_HZ else 0f,
         )
     }
 

@@ -22,9 +22,8 @@ object PulsePlanner {
     const val TEMPO_RELEASE_SECONDS = 6.48
     const val RELEASE_CONTROL_POINTS = 16
     const val MAX_RELEASE_PULSES = 16
-    /** The outgoing bends its tempo over one bar right before the lock, clamped to 1–3 s. */
-    const val BEND_MIN_MS = 1000.0
-    const val BEND_MAX_MS = 3000.0
+    /** The outgoing bends its tempo over this long, right up to the cue: where the new song takes over. */
+    const val BEND_MS = 3000.0
     const val POST_VOCAL_HANDOFF_PULSES = 4
     const val VOCAL_QUIET_FLOOR_DB = -42.0
     const val VOCAL_QUIET_BELOW_REF_DB = 18.0
@@ -79,7 +78,7 @@ object PulsePlanner {
 
         val outPulseMs = (outBeats.last() - outBeats.first()) / TRANSITION_PULSES
         val rate = (inBeats.last() - inBeats.first()) / (outBeats.last() - outBeats.first())
-        val tempo = tempoMaps(outBeats, inBeats, outPulseMs)
+        val tempo = tempoMaps(outBeats, inBeats, ot.cuePulse, outPulseMs)
 
         val outVocalFade = outVocalFade(op, outBeats, ot)
         val reveal = vocalReveal(out, inc, outBeats, inBeats, ot, rate, tempo)
@@ -196,32 +195,32 @@ object PulsePlanner {
     fun smoothstep(x: Double) = x.coerceIn(0.0, 1.0).let { it * it * (3 - 2 * it) }
 
     /**
-     * The incoming song keeps its own tempo; the outgoing one bends to it. Before the lock the
-     * outgoing eases from 1.0 to the incoming's pulse over one bar (1–3 s), its 33 beats are
-     * pinned on the incoming's, then it holds the incoming's pulse as the fill for as long as that lasts.
+     * The incoming song keeps its own tempo; the outgoing one bends to it. It plays at its own
+     * until [BEND_MS] before the cue, eases to the incoming's pulse by the cue, where the listener
+     * starts to hear the new song, and has its beats pinned on the incoming's from there. Past the
+     * last one it holds that pulse as the fill for as long as that lasts.
      */
-    fun tempoMaps(outBeats: DoubleArray, inBeats: DoubleArray, outPulseMs: Double): Tempo {
+    fun tempoMaps(outBeats: DoubleArray, inBeats: DoubleArray, cue: Int, outPulseMs: Double): Tempo {
         val n = TRANSITION_PULSES
         val bar = PULSES_PER_BAR
-        // Outgoing ms per incoming ms over the first and last bar of the lock.
-        val enter = (outBeats[bar] - outBeats[0]) / (inBeats[bar] - inBeats[0])
+        // Outgoing ms per incoming ms over the bar from the cue and the last one.
+        val enter = (outBeats[cue + bar] - outBeats[cue]) / (inBeats[cue + bar] - inBeats[cue])
         val leave = (outBeats[n] - outBeats[n - bar]) / (inBeats[n] - inBeats[n - bar])
-        val rampMs = (PULSES_PER_BAR * outPulseMs).coerceIn(BEND_MIN_MS, BEND_MAX_MS)
         val tailMs = min(TEMPO_RELEASE_SECONDS * 1000, MAX_RELEASE_PULSES * outPulseMs)
-        val segMs = rampMs / RELEASE_CONTROL_POINTS
+        val segMs = BEND_MS / RELEASE_CONTROL_POINTS
         fun rel(k: Int) = 1 + (enter - 1) * smoothstep(k.toDouble() / RELEASE_CONTROL_POINTS)
         val src = ArrayList<Double>()
         val tgt = ArrayList<Double>()
-        var s = outBeats[0]
-        var t = inBeats[0]
+        var s = outBeats[cue]
+        var t = inBeats[cue]
         for (k in RELEASE_CONTROL_POINTS downTo 1) {
             s -= (rel(k - 1) + rel(k)) / 2 * segMs
             t -= segMs
             src.add(0, s)
             tgt.add(0, t)
         }
-        src += outBeats.toList()
-        tgt += inBeats.toList()
+        src += outBeats.drop(cue)
+        tgt += inBeats.drop(cue)
         src += outBeats[n] + 30_000.0 * leave
         tgt += inBeats[n] + 30_000.0
         return Tempo(TempoMap(src.toDoubleArray(), tgt.toDoubleArray()), inBeats[n] + tailMs)
@@ -315,7 +314,9 @@ object PulsePlanner {
     fun gridQa(op: PulseFeatures, ip: PulseFeatures, outBeats: DoubleArray, inBeats: DoubleArray, map: TempoMap): GridQa {
         val outPh = phases(op.drumOnsets, outBeats, op.pulseSubdivision) { it }
         val inPh = phases(ip.drumOnsets, inBeats, ip.pulseSubdivision) { it }
-        val rel = phases(ip.drumOnsets, outBeats, 1) { map.sourceAt(it) }
+        // Beat on beat over all 32 pulses, though the mix only plays them so from the cue on: more onsets to judge by.
+        val pinned = TempoMap(outBeats, inBeats)
+        val rel = phases(ip.drumOnsets, outBeats, 1) { pinned.sourceAt(it) }
         val outP90 = percentile(outPh.map(::abs).toDoubleArray(), 90.0)
         val inP90 = percentile(inPh.map(::abs).toDoubleArray(), 90.0)
         val relMed = percentile(rel, 50.0)
@@ -344,22 +345,25 @@ object PulsePlanner {
         val outRef = mean(op.rmsDb.frames(plan.outBeats.first() / 1000 - 8.0, plan.outBeats.first() / 1000))
         val inRef = mean(ip.rmsDb.frames(plan.inBeats.last() / 1000, plan.inBeats.last() / 1000 + 8.0))
         if (outRef.isNaN() || inRef.isNaN()) return bars to DoubleArray(n + 1)
+        // Nothing to correct while the outgoing still plays alone.
+        val entry = (MixAutomation.entryBar(plan) * PULSES_PER_BAR).toInt()
         val raw = DoubleArray(n + 1) { i ->
+            if (i <= entry) return@DoubleArray 0.0
             val o = op.rmsDb.at(plan.outBeats[i] / 1000)
             val inn = ip.rmsDb.at(plan.inBeats[i] / 1000)
             val po = if (o.isNaN()) 0.0 else MixAutomation.power(MixAutomation.outgoing(plan, bars[i], plan.outBeats[i])) * 10.0.pow(o / 10)
             val pi = if (inn.isNaN()) 0.0 else MixAutomation.power(MixAutomation.incoming(plan, bars[i], plan.inBeats[i])) * 10.0.pow(inn / 10)
             val predicted = 10 * kotlin.math.log10(po + pi + 1e-10)
-            val target = outRef + (inRef - outRef) * i / n
+            val target = outRef + (inRef - outRef) * (i - entry) / (n - entry)
             (target - predicted).coerceIn(LOUDNESS_MIN_DB, LOUDNESS_MAX_DB)
         }
         // Smooth (≈ σ 0.2 s at dance tempos) and taper both ends to 0.
         val smooth = DoubleArray(n + 1) { i ->
             0.25 * raw[max(0, i - 1)] + 0.5 * raw[i] + 0.25 * raw[min(n, i + 1)]
         }
-        smooth[0] = 0.0
+        for (i in 0..entry) smooth[i] = 0.0
         smooth[n] = 0.0
-        smooth[1] *= 0.5
+        smooth[entry + 1] *= 0.5
         smooth[n - 1] *= 0.5
         return bars to smooth
     }
