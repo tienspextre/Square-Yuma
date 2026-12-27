@@ -273,7 +273,7 @@ class SubsonicClient(
      * so an API-only edit would come back on the next scan.
      */
     suspend fun bridgeRemove(songId: String, playlistId: String?, deleteFile: Boolean): Result<Unit> =
-        bridge("/api/navidrome/remove") {
+        bridge("remove") {
             put("song_id", songId)
             put("playlist_id", playlistId ?: JSONObject.NULL)
             put("delete_file", deleteFile)
@@ -289,20 +289,24 @@ class SubsonicClient(
         playlistId: String? = null,
         name: String? = null,
         songIds: List<String> = emptyList(),
-    ): Result<JSONObject> = bridge("/api/navidrome/playlist") {
+    ): Result<JSONObject> = bridge("playlist") {
         put("action", action)
         put("playlist_id", playlistId ?: JSONObject.NULL)
         put("name", name ?: JSONObject.NULL)
         put("song_ids", org.json.JSONArray(songIds))
     }
 
-    private suspend fun bridge(path: String, fill: JSONObject.() -> Unit): Result<JSONObject> =
+    /**
+     * The bridge is reached at Navidrome's own address, under /rest/bridge/, which the proxy
+     * in front of the two hands on to it. It used to be asked for on a port of its own, and
+     * the public address goes through a tunnel that carries none but the web's: every edit
+     * timed out there.
+     */
+    private suspend fun bridge(action: String, fill: JSONObject.() -> Unit): Result<JSONObject> =
         withContext(Dispatchers.IO) {
-            // ponytail: the bridge is assumed on Navidrome's host at :8092; add a setting if it ever moves.
-            val base = preferences.serverUrl.value.trim().toHttpUrlOrNull()
+            val base = preferences.serverUrl.value.trim().removeSuffix("/").removeSuffix("/rest")
+            val url = "$base/rest/bridge/$action".toHttpUrlOrNull()
                 ?: return@withContext Result.failure(IOException("Invalid URL"))
-            val url = base.newBuilder().scheme("http").port(BRIDGE_PORT)
-                .encodedPath(path).query(null).build()
             val auth = preferences.buildAuthParams()
             val body = JSONObject()
                 .put("u", auth["u"]).put("t", auth["t"]).put("s", auth["s"])
@@ -316,7 +320,9 @@ class SubsonicClient(
                         val detail = runCatching { JSONObject(text).optString("detail") }.getOrNull()
                         throw IOException(detail?.ifBlank { null } ?: "Bridge HTTP ${r.code}")
                     }
-                    runCatching { JSONObject(text) }.getOrDefault(JSONObject())
+                    // A login page answers 200 as well: only the bridge's own "ok" is a change made.
+                    runCatching { JSONObject(text) }.getOrNull()?.takeIf { it.optBoolean("ok") }
+                        ?: throw IOException("No lossless-bridge at $url")
                 }
             }
         }
@@ -338,9 +344,5 @@ class SubsonicClient(
     fun buildCoverArtUrl(coverId: String?, size: Int = 600): String? {
         if (coverId.isNullOrBlank()) return null
         return buildUrl("getCoverArt.view", mapOf("id" to coverId, "size" to size.toString()))?.toString()
-    }
-
-    private companion object {
-        const val BRIDGE_PORT = 8092
     }
 }

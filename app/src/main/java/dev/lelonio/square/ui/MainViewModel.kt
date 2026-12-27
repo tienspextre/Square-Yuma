@@ -2456,6 +2456,25 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /**
+     * The NAS's playlists read again without the page going back to a spinner. They change
+     * outside the app, from the downloader's own page, and were read once a start: a list
+     * made or added to there did not show until the app was started again.
+     */
+    fun rereadNasPlaylists() {
+        val backend = container.activeBackend
+        if (backend.id != BackendId.SUBSONIC || inFlight?.isActive == true ||
+            dev.lelonio.square.playback.OfflineMode.active.value
+        ) return
+        viewModelScope.launch {
+            val lists = runCatching { backend.playlists() }.getOrNull() ?: return@launch
+            // A server that did not answer reads as one with no lists: what is shown stays.
+            if (lists.none { it.uri.startsWith("subsonic:playlist:") }) return@launch
+            val ready = _state.value as? UiState.Ready ?: return@launch
+            if (container.activeBackend === backend) _state.value = ready.copy(playlists = withLocalFiles(lists))
+        }
+    }
+
     private fun launchRefresh() = viewModelScope.launch {
         val backend = container.activeBackend
         if (backend.id != BackendId.SPOTIFY) {

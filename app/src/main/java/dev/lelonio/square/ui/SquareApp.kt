@@ -2050,6 +2050,11 @@ fun SquareApp(
 
                         composable(Routes.LIBRARY) {
                             LaunchedEffect(backend, state is MainViewModel.UiState.Ready) { viewModel.syncListeningHistory() }
+                            // On coming to the page, and on coming back to the app while on it.
+                            androidx.lifecycle.compose.LifecycleResumeEffect(backend) {
+                                viewModel.rereadNasPlaylists()
+                                onPauseOrDispose { }
+                            }
                             LibraryScreen(
                                 state = state,
                                 contentPadding = listPadding,
