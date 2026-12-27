@@ -66,6 +66,23 @@ class DjFilterStemBusTest {
     }
 
     @Test
+    fun aMutedDeckIsSilentFromItsFirstSampleEvenAfterAReset() {
+        val t = tone(1000.0)
+        val p = DjFilterAudioProcessor()
+        // The order of a deck being prepared: the old song's reset may come after the opening mix is set.
+        p.applyStems(StemMix(0f, 0f, 0f, 1f))
+        p.reset()
+        p.configure(AudioProcessor.AudioFormat(rate, 2, C.ENCODING_PCM_16BIT))
+        p.flush(AudioProcessor.StreamMetadata(0))
+        val b = ByteBuffer.allocateDirect(4096).order(ByteOrder.nativeOrder())
+        for (k in 0 until 1024) repeat(2) { b.putShort((t(k) * 32767).toInt().toShort()) }
+        b.flip()
+        p.queueInput(b)
+        val o = p.output.order(ByteOrder.nativeOrder())
+        while (o.hasRemaining()) assertEquals(0, o.short.toInt())
+    }
+
+    @Test
     fun lowBandGainLeavesTheMidsAlone() {
         val bass = tone(60.0)
         val mid = tone(1000.0)

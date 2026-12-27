@@ -165,8 +165,9 @@ class DjFilterAudioProcessor : BaseAudioProcessor() {
         if (highPassing) refreshHighPass(highPass)
         if (shelving) refreshLowShelf(bassDb)
         val stem = stems
-        val from = lastStem.copyOf()
         val to = if (stem == null) floatArrayOf(1f, 1f, 1f, 1f) else floatArrayOf(stem.low, stem.mid, stem.high, stem.vocal)
+        if (lastStem[0].isNaN()) to.copyInto(lastStem)
+        val from = lastStem.copyOf()
         val splitting = stem != null || from.any { abs(it - 1f) > 1e-4f }
         val ch = channelCount.coerceAtMost(frameIn.size)
         for (frame in 0 until frames) {
@@ -258,8 +259,9 @@ class DjFilterAudioProcessor : BaseAudioProcessor() {
         resetCoefficientTracking()
     }
 
+    // The automation stays: it is the engine's to clear. A stopped deck resets on the playback
+    // thread, some time later, and took the next mix's opening gains with it.
     override fun onReset() {
-        clearAutomation()
         resetDelayLines()
         resetCoefficientTracking()
         channelCount = 0
@@ -278,7 +280,8 @@ class DjFilterAudioProcessor : BaseAudioProcessor() {
         for (state in highPassState) state.fill(0.0)
         for (state in shelfState) state.fill(0.0)
         for (state in bandState) state.fill(0.0)
-        lastStem.fill(1f)
+        // Nothing to ramp from: the first block is at its gains already, not on its way down from full.
+        lastStem.fill(Float.NaN)
     }
 
     /** [runBiquad] on the four state slots starting at [o]. */
