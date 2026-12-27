@@ -34,9 +34,11 @@ Bungee, and the DJ filter.
 | vocal stem RMS (all vocal logic) | `PulseFeatures.vocalDb` (50 ms) | Inside ONNX windows: mix RMS dB + 20·log10(open-unmix mask). Elsewhere: JSON `vocalDb`, a 300–3400 Hz band proxy from the analyzer. |
 | `short_term_rms_db`, LUFS | JSON `rmsDb` (50 ms) | Mix RMS. Loudness matching keeps the existing −16 LUFS normalisation. |
 | CUE-DETR candidates, `choose_cue` | `pulse/CuePlanner.kt` | Candidates are `mixOutCandidates`/`mixInCandidates` + phrase boundaries, snapped to `beats`. Outgoing: latest in [0.55·dur, dur−4 s]. Incoming: earliest ≤ min(0.35·dur, 75 s). |
-| `outgoing_rhythm_timing` | `CuePlanner.outgoing` | Vocal ref = P75 of per-beat vocal dB over the 32 beats before the cue, quiet = max(−42, ref−18). End = first quiet beat within +32 beats, +`POST_VOCAL_HANDOFF_PULSES` (4); start = end − 32. `cuePulse` = beat of the last sustained vocal frame, clipped to [16, 28]; 16 with no vocal. |
-| `refine_incoming_cue` | `CuePlanner.incoming` | Score = after + 0.65·min(rise, 12) over 8 beats of `rhythmDb`; strong if after ≥ P90 − 10; taken if it gains ≥ 3 dB or the original cue is weak. |
+| `outgoing_rhythm_timing` | `CuePlanner.outgoing` | Vocal ref = P75 of per-beat vocal dB over the 32 beats before the cue, quiet = max(−42, ref−18). End = first quiet beat within +32 beats, +`POST_VOCAL_HANDOFF_PULSES` (4); start = end − 32. `cuePulse` = beat of the last sustained vocal frame, clipped to [16, 28]; 16 with no vocal. Square-Yuma then moves the cue to the next bar line (the one before only when the song has no room left): the bars of both songs line up, not just the beats. |
+| `refine_incoming_cue` | `CuePlanner.incoming` | Score = after + 0.65·min(rise, 12) over 8 beats of `rhythmDb`; strong if after ≥ P90 − 10; taken if it gains ≥ 3 dB or the original cue is weak. Every candidate is on a bar line. |
 | `build_tempo_map` | `PulsePlanner.tempoMaps` | Square-Yuma inverts it: the incoming keeps its own tempo. The outgoing plays at its own tempo until 3 s before the cue beat (`cuePulse`, where the listener starts to hear the new song), eases to the incoming's pulse by the cue (16 segments), has its beats pinned onto the incoming's from there, then holds that pulse as the fill. The incoming is silent until the bend starts: before it the two beats would clash. |
+| (not upstream) | `PulsePlanner.pulseStep` | One lock pulse is 1, 2 or ½ incoming pulses, whichever brings the tempos closest: 128 → 70 BPM locks to 140. |
+| (not upstream) | `PulsePlan.keyClash` | Keys that are not Camelot neighbours (the outgoing's read at its ending): no fill, the incoming's body waits for the last half bar before the cue, the outgoing is gone a bar after it. Only the drums overlap. |
 | `build_outgoing_fill_tempo_map` | (same map) | The outgoing map's last segment holds the lock's last-bar rate for 30 s. |
 | `detect_vocal_handoff` | `pulse/VocalPlanner.outgoingFade` | Outgoing vocal fades only after the last sustained active frame, over 0.5 bar. |
 | `detect_next_vocal_line_start` | `VocalPlanner.nextLineStart` | 50 ms frames from release end − 3 s to + 30 s, quiet = max(−42, P75 − 15); gap ≥ 0.04 s then ≥ 0.75 s active (one dropout allowed); 25 ms high-res pass when the wait exceeds 1.5 s. |
@@ -46,7 +48,7 @@ Bungee, and the DJ filter.
 | stem gains on the bars axis | `pulse/MixAutomation.kt` | Same bar ranges (`cue_bar = cuePulse/4`, bed/rhythm ends, tail start). Stems map onto bands: bass → low, drums → low+high, other → mid, vocals → M/S duck. The incoming comes in over the bend: body from its start, highs from its half, 170 Hz high-pass until the cue; 3.6 kHz "dark" low-pass on the outgoing. |
 | `OUTGOING_FILL*` | `MixAutomation.fill` | Level = clip(rmsIn/rmsOut · 10^(−6/20), 0.28, 0.65), floor applied to every outgoing gain during the lock, then the fill runs after handoff until the outgoing vocal fade ends. |
 | `smooth_loudness_control` | `pulse/LoudnessControl.kt` | Predicted from `rmsDb` + the gain plan: correction = clip(target/predicted, −3 dB, +5 dB), smoothed (σ ≈ 0.2 s), tapered over 0.5 s at both ends; applied through deck volume. |
-| `drum_grid_qa`, `beat_alignment_qa` | `pulse/GridQa.kt` | Per side: `drumOnsets` in the transition vs the subdivided grid, pass if p90 \|phase\| ≤ 0.32·pulse. Pair: \|median relative phase\| ≤ 0.12·pulse after the tempo map; local rates within [0.82, 1.25] and monotonic. **Fail ⇒ reject** the beat-match (automix-engine only reports) and fall back to FILTER_SWEEP (grid confidence ≥ 0.2) or EQUAL_POWER. |
+| `drum_grid_qa`, `beat_alignment_qa` | `pulse/GridQa.kt` | Per side: `drumOnsets` in the transition vs the subdivided grid, pass if p90 \|phase\| ≤ 0.32·pulse. Pair: \|median relative phase\| ≤ 0.12·pulse after the tempo map; local rates within [0.82, 1.25] and monotonic. **Fail ⇒ reject** the beat-match (automix-engine only reports) and play the song out (§6). |
 | JSON report | `pulse/MixReport.kt` → `filesDir/automix/reports/` | Inputs, chosen cues, tempo map, vocal mode, fill, every QA metric and the accept/reject reason. Last 50 kept; included in *Save a report*. |
 | `pair_identity`, `PAIR_ANALYSIS_CACHE_VERSION` | `smart/PairCache.kt` → `filesDir/automix/pairs/` | id = sha256(trackIdA \| trackIdB \| analysis version \| pair version)[:16]. |
 | `STEM_WINDOW_SECONDS` = 60, `STEM_WINDOW_PREROLL_SECONDS` = 5 | `smart/AudioDecoder.kt` | Head 0–65 s, tail dur−65 s → end, for every source. |
@@ -80,7 +82,7 @@ by `tailOffset` when parsed, as before.
   outgoing ms → incoming ms), `tailEndMs` (incoming ms), `outVocalFadeBars`, `inVocal`
   (`mode` CUE_SYNC | TWO_STAGE | NONE, `fadeStartMs`, `lineStartMs`, `lineGain`, `tailMs`, on
   the incoming track clock), `fill` (`level`, `endMs` on the outgoing clock), `loudness`
-  (correction points on the bars axis), `beatmatched`, `fallbackStyle`, `qa`, `pairId`.
+  (correction points on the bars axis), `beatmatched`, `keyClash`, `qa`, `pairId`.
 
 `AutomixPlan` stays as it is for the legacy engine (its loop fields are removed with Loop Mix).
 
@@ -114,8 +116,10 @@ TAIL → IDLE.  Seek, skip, queue edit, sleep timer, pause beyond a stall → ca
       reset (tail included).
 ```
 
-Beat-match rejected by QA ⇒ the same machine runs with constant rate 1.0 and the fallback
-style's curves (`MixStyles`), length 16 beats (FILTER_SWEEP) or the user's crossfade (EQUAL_POWER).
+No beat-match (rejected by QA, no pulse, next song not analysed yet, or seeked past the mix) ⇒
+`PulsePlanner.playOut`, after Apple's dead-air removal: the outgoing plays to its own end, and the
+incoming opens from its first sound, at full level, once that ending has dropped below −30 dB for
+good (and 15 dB below the song's own level). They overlap 1–10 s; nothing is stretched or filtered.
 
 ## 7. Caching and battery
 
@@ -128,6 +132,6 @@ style's curves (`MixStyles`), length 16 beats (FILTER_SWEEP) or the user's cross
 ## 8. Testing
 
 Pure-Kotlin unit tests (no device): 32-pulse alignment and pinning, mid-lyric exit wait,
-cue-sync vs two-stage selection, release shape and length, QA rejection fallback with its
-reason in the report, `TransitionRules` compatibility, M/S duck response, tempo-map media
+cue-sync vs two-stage selection, release shape and length, QA rejection with its reason in the
+report, bar lines of both songs at the cue, half/double time, clashing keys, play-out placement, `TransitionRules` compatibility, M/S duck response, tempo-map media
 duration math, battery guard skipping the model pass.

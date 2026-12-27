@@ -21,6 +21,8 @@ enum class MixStyle {
     BASS_HANDOFF,
     /** No usable grid: equal-power, with a vocal-separation filter as far as the two vocals clash. */
     EQUAL_POWER,
+    /** Not a mix: the outgoing plays to its own end, the incoming opens as recorded under its last breath. */
+    PLAY_OUT,
 }
 
 /** One deck's settings at one instant of a transition. */
@@ -110,6 +112,7 @@ object MixStyles {
                 val inHp = if (clash > 0) entryHighPass(p, clash, VOCAL_SEPARATION_HIGH_PASS_HZ, VOCAL_OPEN_BY) else OFF_HZ
                 DeckShape(fall(p), outLp, OFF_HZ, 0.0) to DeckShape(rise(p), OPEN_HZ, inHp, 0.0)
             }
+            MixStyle.PLAY_OUT -> DeckShape(fall(p), OPEN_HZ, OFF_HZ, 0.0) to DeckShape(1f, OPEN_HZ, OFF_HZ, 0.0)
         }
     }
 

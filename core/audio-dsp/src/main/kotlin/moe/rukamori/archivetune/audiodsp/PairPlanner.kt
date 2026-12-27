@@ -31,8 +31,12 @@ class MixFeatures(
     val bpmTail: Double = 0.0,
     /** Parallel to [curveT]: energy below 250 Hz against the track's own reference (kick and bass). */
     val lowEnergy: DoubleArray = DoubleArray(0),
+    /** The ending's own key, where the ending was analysed: a song may modulate. */
+    val keyTail: String = "",
 ) {
     fun lowEnergyAt(t: Double) = if (lowEnergy.size == curveT.size) at(t, lowEnergy) else 0.0
+
+    val outKey: String get() = keyTail.ifBlank { key }
 
     val outBpm: Double get() = bpmTail.takeIf { it > 0.0 } ?: bpm
 
@@ -116,6 +120,7 @@ class MixFeatures(
                 coveredFrom = f.coveredFrom,
                 bpmTail = m.optDouble("tailBpm", 0.0).takeIf { gridOk && it > 0.0 } ?: 0.0,
                 lowEnergy = f.lowEnergy,
+                keyTail = f.keyTail,
             )
         }.getOrDefault(f)
 
@@ -175,6 +180,7 @@ class MixFeatures(
                 outCues = cues(src, "mixOutCandidates", shift),
                 coveredFrom = if (tail != null) tailOffset else 0.0,
                 lowEnergy = low,
+                keyTail = tail?.optString("key", "").orEmpty(),
             )
         }.getOrNull()
     }

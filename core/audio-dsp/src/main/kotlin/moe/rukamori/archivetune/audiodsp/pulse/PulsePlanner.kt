@@ -1,9 +1,14 @@
 package moe.rukamori.archivetune.audiodsp.pulse
 
 import kotlin.math.abs
+import kotlin.math.floor
+import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
+import kotlin.math.roundToInt
+import kotlin.math.roundToLong
+import moe.rukamori.archivetune.audiodsp.AutomixPlan
 import moe.rukamori.archivetune.audiodsp.MixFeatures
 import moe.rukamori.archivetune.audiodsp.MixStyle
 import moe.rukamori.archivetune.audiodsp.PairPlanner
@@ -52,6 +57,15 @@ object PulsePlanner {
     const val QA_MIN_ONSETS = 8
     const val LOUDNESS_MIN_DB = -3.0
     const val LOUDNESS_MAX_DB = 5.0
+    /** Play-out: the new song comes in once the old one's ending has dropped this far for good... */
+    const val PLAY_OUT_DB = -30.0
+    /** ...and this far below its own level, so a quiet song is not taken for an ending. */
+    const val PLAY_OUT_BELOW_REF_DB = 15.0
+    const val AUDIBLE_DB = -55.0
+    const val PLAY_OUT_MIN_S = 1.0
+    const val PLAY_OUT_MAX_S = 10.0
+    /** Handed over this long before the file ends: a deck that reaches it stops, and shows as paused. */
+    const val PLAY_OUT_END_GUARD_S = 0.3
     /** ponytail: the head window is 65 s; cues past this leave too little after them to score. */
     const val MAX_ENTRY_S = 40.0
 
@@ -67,13 +81,14 @@ object PulsePlanner {
         val cueT = (out.mix.outCues.map { it.t } + out.mix.phrases.toList())
             .filter { it in 0.55 * out.durationSec..end - 4.0 }
             .maxOrNull() ?: max(0.55 * out.durationSec, end - 4.0 - TRANSITION_PULSES / 2 * op.pulseSec)
-        val ot = outgoingTiming(op, nearest(op.beats, cueT), end) ?: return null
+        val ot = outgoingTiming(op, nearest(op.beats, cueT), end, barBeats(out)) ?: return null
         val outBeats = DoubleArray(TRANSITION_PULSES + 1) { beatAt(op.beats, op.pulseSec, ot.start + it) * 1000 }
 
         // Incoming: drum/bass-refined cue, landing on pulse cuePulse of the lock.
         val inCue = incomingCue(inc)
+        val step = pulseStep(op.pulseSec, ip.pulseSec)
         val inBeats = DoubleArray(TRANSITION_PULSES + 1) {
-            beatAt(ip.beats, ip.pulseSec, inCue - ot.cuePulse + it) * 1000
+            beatAt(ip.beats, ip.pulseSec, inCue + (it - ot.cuePulse) * step) * 1000
         }
 
         val outPulseMs = (outBeats.last() - outBeats.first()) / TRANSITION_PULSES
@@ -82,8 +97,9 @@ object PulsePlanner {
 
         val outVocalFade = outVocalFade(op, outBeats, ot)
         val reveal = vocalReveal(out, inc, outBeats, inBeats, ot, rate, tempo)
-        val fill = if (reveal.mode == VocalMode.CUE_SYNC) null else fill(op, ip, outBeats, inBeats, tempo)
-        val qa = gridQa(op, ip, outBeats, inBeats, tempo.outTempo)
+        val keyClash = PairPlanner.camelotCompatible(out.mix.outKey, inc.mix.key) == false
+        val fill = if (reveal.mode == VocalMode.CUE_SYNC || keyClash) null else fill(op, ip, outBeats, inBeats, tempo)
+        val qa = gridQa(op, ip, outBeats, inBeats, tempo.outTempo, step)
         val draft = PulsePlan(
             outBeats = outBeats,
             inBeats = inBeats,
@@ -96,14 +112,38 @@ object PulsePlanner {
             loudnessBars = DoubleArray(0),
             loudnessDb = DoubleArray(0),
             beatmatched = qa.passed,
-            fallbackStyle = if (qa.passed) null
-            else if (min(out.mix.beatConfidence, inc.mix.beatConfidence) >= PairPlanner.MIN_DJ_CONFIDENCE) MixStyle.FILTER_SWEEP
-            else MixStyle.EQUAL_POWER,
+            keyClash = keyClash,
             qa = qa,
             pairId = pairId,
         )
         val (bars, db) = loudness(draft, op, ip)
         return draft.copy(loudnessBars = bars, loudnessDb = db)
+    }
+
+    // ---- play-out ----
+
+    /**
+     * The songs that are not beat-mixed: the old one plays to its own end, and the new one comes in
+     * from its first sound as that ending dies away, so only the dead air between them goes.
+     */
+    fun playOut(out: PulseFeatures?, outSec: Double, inc: PulseFeatures?): AutomixPlan {
+        val from = max(0.0, outSec - 60.0)
+        // An ending nobody analysed is taken as loud to the last second.
+        val tail = out?.rmsDb?.takeIf { !it.at(outSec - 1.0).isNaN() }?.frames(from, outSec) ?: DoubleArray(0)
+        val quiet = min(PLAY_OUT_DB, percentile(tail.filter { it > AUDIBLE_DB }.toDoubleArray(), 50.0) - PLAY_OUT_BELOW_REF_DB)
+        fun after(db: Double) = tail.indexOfLast { it > db }.let { if (it < 0) outSec else min(outSec, from + (it + 1) * Envelope.HOP) }
+        val end = min(after(AUDIBLE_DB), outSec - PLAY_OUT_END_GUARD_S)
+        val overlap = (end - after(quiet)).coerceIn(PLAY_OUT_MIN_S, PLAY_OUT_MAX_S)
+        val entry = inc?.rmsDb?.frames(0.0, MAX_ENTRY_S)?.indexOfFirst { it > AUDIBLE_DB } ?: 0
+        val ms = (overlap * 1000).roundToLong()
+        return AutomixPlan(
+            triggerOffsetMs = ms,
+            durationMs = ms,
+            incomingStartMs = (max(0, entry - 1) * Envelope.HOP * 1000).roundToLong(),
+            enableBassSwap = false,
+            triggerAtMs = ((end - overlap) * 1000).roundToLong(),
+            style = MixStyle.PLAY_OUT,
+        )
     }
 
     // ---- grid helpers ----
@@ -114,6 +154,23 @@ object PulsePlanner {
         i >= beats.size -> beats.last() + (i - beats.size + 1) * pulse
         else -> beats[i]
     }
+
+    /** The same between beats. */
+    private fun beatAt(beats: DoubleArray, pulse: Double, x: Double): Double {
+        val i = floor(x).toInt()
+        val a = beatAt(beats, pulse, i)
+        return a + (beatAt(beats, pulse, i + 1) - a) * (x - i)
+    }
+
+    /** Incoming pulses per outgoing one: 1, or 2 / ½ where one song counts twice as fast as the other. */
+    fun pulseStep(outPulse: Double, inPulse: Double): Double =
+        doubleArrayOf(1.0, 0.5, 2.0).minBy { abs(ln(inPulse * it / outPulse)) }
+
+    /** Pulses that open a bar, in order; empty when no bars were found. */
+    private fun barBeats(s: Side): List<Int> = s.mix.downbeats.toList()
+        .map { it to nearest(s.pulse.beats, it) }
+        .filter { (t, i) -> abs(s.pulse.beats[i] - t) <= s.pulse.pulseSec / 2 }
+        .map { it.second }.distinct()
 
     fun nearest(beats: DoubleArray, t: Double): Int {
         var i = beats.binarySearch(t)
@@ -147,7 +204,8 @@ object PulsePlanner {
 
     class OutTiming(val start: Int, val end: Int, val cuePulse: Int, val quietDb: Double, val lastVocalBeat: Int?)
 
-    fun outgoingTiming(p: PulseFeatures, cue: Int, endSec: Double): OutTiming? {
+    /** [bars] are the pulses a bar opens on: the new song takes over on one, its own bars on this song's. */
+    fun outgoingTiming(p: PulseFeatures, cue: Int, endSec: Double, bars: List<Int> = emptyList()): OutTiming? {
         val v = { i: Int -> beatDb(p.vocalDb, p.beats, p.pulseSec, i) }
         val ref = percentile(DoubleArray(TRANSITION_PULSES) { v(cue - TRANSITION_PULSES + it) }, 75.0)
         val quiet = if (ref.isNaN()) VOCAL_QUIET_FLOOR_DB else max(VOCAL_QUIET_FLOOR_DB, ref - VOCAL_QUIET_BELOW_REF_DB)
@@ -159,7 +217,14 @@ object PulsePlanner {
         if (start < 0) return null
         val lastVocal = (end downTo start).firstOrNull { v(it).let { d -> !d.isNaN() && d > quiet } }
         val cuePulse = lastVocal?.let { (it + 1 - start).coerceIn(CUE_PULSE, MAX_CUE_PULSE) } ?: CUE_PULSE
-        return OutTiming(start, end, cuePulse, quiet, lastVocal)
+        val at = start + cuePulse
+        fun startFor(c: Int) = c - (c - start).coerceIn(CUE_PULSE, MAX_CUE_PULSE)
+        // The next bar once the line is over; the one before only when the song has no room left.
+        val c = bars.firstOrNull { it in at until at + PULSES_PER_BAR && beatAt(p.beats, p.pulseSec, startFor(it) + TRANSITION_PULSES) <= endSec }
+            ?: bars.lastOrNull { it in at - PULSES_PER_BAR + 1 until at && startFor(it) >= 0 }
+            ?: at
+        val s = startFor(c)
+        return OutTiming(s, s + TRANSITION_PULSES, c - s, quiet, lastVocal)
     }
 
     // ---- refine_incoming_cue ----
@@ -174,9 +239,12 @@ object PulsePlanner {
             val rise = if (before.isNaN()) 0.0 else after - before
             return after to (after + CUE_RISE_WEIGHT * min(rise, CUE_RISE_CAP_DB))
         }
-        val original = s.mix.inCues.minByOrNull { it.t }?.t?.takeIf { it <= limit }?.let { nearest(p.beats, it) } ?: 0
+        // The analyzer's cues sit on its own bars; the beat model may have found others.
+        val bars = barBeats(s)
+        fun onBar(i: Int) = bars.minByOrNull { abs(it - i) }?.takeIf { abs(it - i) <= PULSES_PER_BAR / 2 } ?: i
+        val original = onBar(s.mix.inCues.minByOrNull { it.t }?.t?.takeIf { it <= limit }?.let { nearest(p.beats, it) } ?: 0)
         val candidates = (s.mix.inCues.map { it.t } + s.mix.phrases.toList() + s.mix.downbeats.toList())
-            .filter { it in 0.0..limit }.map { nearest(p.beats, it) }.distinct()
+            .filter { it in 0.0..limit }.map { onBar(nearest(p.beats, it)) }.distinct()
         if (candidates.isEmpty()) return original
         val p90 = percentile(p.rhythmDb.frames(0.0, limit + CUE_SCORE_WINDOW * p.pulseSec), 90.0)
         val strong = { after: Double -> !after.isNaN() && !p90.isNaN() && after >= p90 - CUE_STRONG_BELOW_P90_DB }
@@ -311,12 +379,15 @@ object PulsePlanner {
             (x - Math.round(x)) / sub
         }.toDoubleArray()
 
-    fun gridQa(op: PulseFeatures, ip: PulseFeatures, outBeats: DoubleArray, inBeats: DoubleArray, map: TempoMap): GridQa {
+    /** [step]: incoming pulses per lock pulse, see [pulseStep]. */
+    fun gridQa(
+        op: PulseFeatures, ip: PulseFeatures, outBeats: DoubleArray, inBeats: DoubleArray, map: TempoMap, step: Double = 1.0,
+    ): GridQa {
         val outPh = phases(op.drumOnsets, outBeats, op.pulseSubdivision) { it }
-        val inPh = phases(ip.drumOnsets, inBeats, ip.pulseSubdivision) { it }
+        val inPh = phases(ip.drumOnsets, inBeats, (ip.pulseSubdivision * step).roundToInt().coerceIn(1, 4)) { it }
         // Beat on beat over all 32 pulses, though the mix only plays them so from the cue on: more onsets to judge by.
         val pinned = TempoMap(outBeats, inBeats)
-        val rel = phases(ip.drumOnsets, outBeats, 1) { pinned.sourceAt(it) }
+        val rel = phases(ip.drumOnsets, outBeats, if (step > 1) 2 else 1) { pinned.sourceAt(it) }
         val outP90 = percentile(outPh.map(::abs).toDoubleArray(), 90.0)
         val inP90 = percentile(inPh.map(::abs).toDoubleArray(), 90.0)
         val relMed = percentile(rel, 50.0)
@@ -376,7 +447,7 @@ object PulsePlanner {
         put("out", outId)
         put("in", inId)
         put("beatmatched", plan.beatmatched)
-        put("fallback", plan.fallbackStyle?.name ?: JSONObject.NULL)
+        put("keyClash", plan.keyClash)
         put("cuePulse", plan.cuePulse)
         put("outBeats", arr(plan.outBeats))
         put("inBeats", arr(plan.inBeats))

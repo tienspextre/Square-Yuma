@@ -179,7 +179,8 @@ data class PulsePlan(
     val loudnessBars: DoubleArray,
     val loudnessDb: DoubleArray,
     val beatmatched: Boolean,
-    val fallbackStyle: moe.rukamori.archivetune.audiodsp.MixStyle?,
+    /** The two keys fight: no more than the drums of both at once, and the old song gone a bar after the cue. */
+    val keyClash: Boolean,
     val qa: GridQa,
     val pairId: String,
 )

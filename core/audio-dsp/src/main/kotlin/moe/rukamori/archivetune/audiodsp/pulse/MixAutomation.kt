@@ -59,7 +59,7 @@ object MixAutomation {
             val left = 1f - ramp(sourceMs, handoff, fill.endMs)
             return StemMix(0f, floor * left, floor * left, vocal * floor * left, lowPassHz = DARK_LOW_PASS_HZ)
         }
-        val fade = 1f - ramp(bars, cue, LOCK_BARS)
+        val fade = 1f - ramp(bars, cue, if (plan.keyClash) cue + 1 else LOCK_BARS)
         val body = lerp(floor, 1f, fade)
         return StemMix(
             low = 1f - ramp(bars, cue, cue + SWAP_BARS),
@@ -88,7 +88,7 @@ object MixAutomation {
         val entry = entryBar(plan)
         return StemMix(
             low = ramp(bars, cue, cue + SWAP_BARS),
-            mid = ramp(bars, entry, cue),
+            mid = ramp(bars, if (plan.keyClash) maxOf(entry, cue - SWAP_BARS) else entry, cue),
             // The drums wait for the second half of the bend: by then the beats are all but together.
             high = ramp(bars, (entry + cue) / 2, cue),
             vocal = vocal,

@@ -94,6 +94,7 @@ class YumaDualDeckPlayer private constructor(
 
     private var preparedStandbyIndex: Int = C.INDEX_UNSET
     private var preparedStandbyMediaId: String? = null
+    private var preparedCueMs: Long = 0L
     private var isStandbyPrimed: Boolean = false
 
     private var lastTriggeredIndex: Int = C.INDEX_UNSET
@@ -204,10 +205,9 @@ class YumaDualDeckPlayer private constructor(
         private const val START_LEAD_MS = 300.0
         private const val TAIL_MAX_MS = 40_000L
         private const val TAIL_END_GUARD_MS = 80L
-        private const val FALLBACK_SWEEP_BEATS = 16
         private const val DEFAULT_TRACK_SEC = 240.0
         private const val ANALYSIS_VERSION = 5
-        private const val PULSE_VERSION = 1
+        private const val PULSE_VERSION = 2
 
         operator fun invoke(host: PlaybackHost): YumaDualDeckPlayer {
             val filterA = DjFilterAudioProcessor()
@@ -516,6 +516,9 @@ class YumaDualDeckPlayer private constructor(
         if (targetIndex !in 0 until count) return
         val targetItem = runCatching { active.getMediaItemAt(targetIndex) }.getOrNull() ?: return
         if (preparedStandbyIndex == targetIndex && preparedStandbyMediaId == targetItem.mediaId) {
+            // Seeked past the mix, or analysed since: the same song, from another point.
+            if (cueInMs != preparedCueMs) standbyDeck.player.seekTo(targetIndex, cueInMs)
+            preparedCueMs = cueInMs
             return
         }
 
@@ -539,6 +542,7 @@ class YumaDualDeckPlayer private constructor(
 
         preparedStandbyIndex = targetIndex
         preparedStandbyMediaId = targetItem.mediaId
+        preparedCueMs = cueInMs
         isStandbyPrimed = false
     }
 
@@ -628,17 +632,17 @@ class YumaDualDeckPlayer private constructor(
                 }
 
                 val defaultFadeMs = (crossfadeSec * 1000L).coerceAtLeast(3000L)
-                val pulse = if (automixEnabled && !AudioEffects.automixLegacy.value && outgoingAnalysis != null && incomingAnalysis != null) {
+                val planned = if (automixEnabled && !AudioEffects.automixLegacy.value && outgoingAnalysis != null) {
                     pulsePlan(outgoingAnalysis, incomingAnalysis, currentTrackId, nextTrackId, duration, nextMediaItem)
-                        ?.takeIf { currentPos <= (it.outTempo?.sourceMs?.first() ?: it.outBeats.first()) + 1000.0 }
                 } else null
-                if (pulse != null && pulse.beatmatched) {
+                val pulse = planned?.mix?.takeIf { currentPos <= it.outTempo!!.sourceMs.first() + 1000.0 }
+                if (pulse != null) {
                     schedulePulse(pulse, nextIndex, nextMediaItem, outgoingAnalysis!!, incomingAnalysis!!, currentPos, currentTrackId)
                     continue
                 }
                 disarmTempo()
-                val pulseFallback = pulse?.let { fallbackPlan(it, defaultFadeMs) }
-                val pair = if (pulseFallback != null) pulseFallback else if (automixEnabled && outgoingAnalysis != null && incomingAnalysis != null) {
+                // Nothing to beat-match, or seeked past it: the song plays to its own end.
+                val pair = if (planned != null) planned.playOut else if (automixEnabled && outgoingAnalysis != null && incomingAnalysis != null) {
                     // Seeked past its exit: the one-sided planner re-anchors to where we are.
                     pairPlan(outgoingAnalysis, incomingAnalysis, duration, defaultFadeMs)
                         ?.takeIf { currentPos <= (it.triggerAtMs ?: 0L) + 1000L }
@@ -669,7 +673,8 @@ class YumaDualDeckPlayer private constructor(
                     )
                 }
 
-                val minRemainingForFade = (automixPlan.durationMs + 500L).coerceAtMost(duration)
+                val endGuardMs = if (automixPlan.style == MixStyle.PLAY_OUT) 0L else 500L
+                val minRemainingForFade = (automixPlan.durationMs + endGuardMs).coerceAtMost(duration)
                 val planTriggerAt = automixPlan.triggerAtMs
                 val triggerAtMs = if (planTriggerAt != null && planTriggerAt > 0L) {
                     planTriggerAt
@@ -704,7 +709,7 @@ class YumaDualDeckPlayer private constructor(
                 }
 
                 // Stage 1: Prepare Standby Ahead of time
-                if (remainingToTrigger <= prepareAheadMs && preparedStandbyIndex != nextIndex) {
+                if (remainingToTrigger <= prepareAheadMs) {
                     prepareStandby(nextIndex, cueInMs)
                 }
 
@@ -740,7 +745,10 @@ class YumaDualDeckPlayer private constructor(
     // starts that much early, so the trim is not left to pull it in audibly. 60 ms is a first guess.
     private var startLagMs = 60.0
 
-    private class PulseCache(val out: TrackAnalysisResult, val inc: TrackAnalysisResult, val durationMs: Long, val plan: PulsePlan?)
+    /** [mix] is the beat-match when the pair passed for one, [playOut] what happens otherwise. */
+    private class PulseCache(
+        val out: TrackAnalysisResult, val inc: TrackAnalysisResult?, val durationMs: Long, val mix: PulsePlan?, val playOut: AutomixPlan,
+    )
     private var pulseCache: PulseCache? = null
     private val reports by lazy { ReportStore.at(host.context.filesDir) }
 
@@ -749,46 +757,28 @@ class YumaDualDeckPlayer private constructor(
     // ponytail: in-memory per pair; planning is pure math in milliseconds, so PairCache on disk
     // is not used yet. Wire it in if planning ever shows up in a profile.
     private fun pulsePlan(
-        out: TrackAnalysisResult, inc: TrackAnalysisResult, outId: String, incId: String, durationMs: Long, next: MediaItem,
-    ): PulsePlan? {
-        pulseCache?.let { if (it.out === out && it.inc === inc && it.durationMs == durationMs) return it.plan }
+        out: TrackAnalysisResult, inc: TrackAnalysisResult?, outId: String, incId: String, durationMs: Long, next: MediaItem,
+    ): PulseCache {
+        pulseCache?.let { if (it.out === out && it.inc === inc && it.durationMs == durationMs) return it }
+        val op = PulseFeatures.parse(out.rawJson, out.tailRawJson, out.tailOffset, out.modelJson)
+        val ip = inc?.let { PulseFeatures.parse(it.rawJson, modelJson = it.modelJson) }
+        val pairId = moe.rukamori.archivetune.playback.smart.PairCache.id(outId, incId, ANALYSIS_VERSION, PULSE_VERSION)
         val plan = runCatching {
+            if (inc == null || op == null || ip == null) return@runCatching null
             val om = MixFeatures.parse(out.rawJson, out.tailRawJson, out.tailOffset, out.modelJson) ?: return@runCatching null
-            val op = PulseFeatures.parse(out.rawJson, out.tailRawJson, out.tailOffset, out.modelJson) ?: return@runCatching null
             val im = MixFeatures.parse(inc.rawJson, modelJson = inc.modelJson) ?: return@runCatching null
-            val ip = PulseFeatures.parse(inc.rawJson, modelJson = inc.modelJson) ?: return@runCatching null
             val incSec = next.mediaMetadata.durationMs?.takeIf { it > 0 }?.div(1000.0) ?: DEFAULT_TRACK_SEC
-            PulsePlanner.plan(
-                PulsePlanner.Side(om, op, durationMs / 1000.0),
-                PulsePlanner.Side(im, ip, incSec),
-                moe.rukamori.archivetune.playback.smart.PairCache.id(outId, incId, ANALYSIS_VERSION, PULSE_VERSION),
-            )
+            PulsePlanner.plan(PulsePlanner.Side(om, op, durationMs / 1000.0), PulsePlanner.Side(im, ip, incSec), pairId)
         }.onFailure { android.util.Log.w("Automix", "pulse plan failed", it) }.getOrNull()
-        pulseCache = PulseCache(out, inc, durationMs, plan)
-        if (plan != null) {
-            val json = PulsePlanner.report(plan, outId, incId).toString()
-            scope.launch(Dispatchers.IO) { reports.write("${System.currentTimeMillis()}-${plan.pairId}.json", json) }
+        val playOut = PulsePlanner.playOut(op, durationMs / 1000.0, ip)
+        if (inc != null) {
+            val json = (plan?.let { PulsePlanner.report(it, outId, incId) }
+                ?: org.json.JSONObject().put("pairId", pairId).put("out", outId).put("in", incId).put("beatmatched", false))
+                .put("playOut", org.json.JSONObject().put("atMs", playOut.triggerAtMs).put("overlapMs", playOut.durationMs).put("entryMs", playOut.incomingStartMs))
+                .toString()
+            scope.launch(Dispatchers.IO) { reports.write("${System.currentTimeMillis()}-$pairId.json", json) }
         }
-        return plan
-    }
-
-    /** QA rejected the beat-match: a plain style at rate 1.0, placed on the analysed beats. */
-    private fun fallbackPlan(p: PulsePlan, defaultFadeMs: Long): AutomixPlan {
-        val pulseMs = (p.outBeats.last() - p.outBeats.first()) / PulsePlanner.TRANSITION_PULSES
-        val sweep = p.fallbackStyle == MixStyle.FILTER_SWEEP
-        val fade = if (sweep) (FALLBACK_SWEEP_BEATS * pulseMs).roundToLong() else defaultFadeMs
-        val cue = p.inBeats[p.cuePulse]
-        val trigger = p.outBeats[p.cuePulse]
-        return AutomixPlan(
-            triggerOffsetMs = fade,
-            durationMs = fade,
-            // The incoming cue lands mid-fade on the outgoing cue beat.
-            incomingStartMs = (cue - fade / 2.0).roundToLong().coerceAtLeast(0L),
-            enableBassSwap = sweep,
-            triggerAtMs = (trigger - fade / 2.0).roundToLong(),
-            tier = TransitionTier.PLAIN_CROSSFADE,
-            style = p.fallbackStyle,
-        )
+        return PulseCache(out, inc, durationMs, plan?.takeIf { it.beatmatched }, playOut).also { pulseCache = it }
     }
 
     private suspend fun schedulePulse(
@@ -816,7 +806,7 @@ class YumaDualDeckPlayer private constructor(
             )
         }
         val remaining = trigger - pos
-        if (remaining <= lockMs + PULSE_PREPARE_MS && preparedStandbyIndex != nextIndex) prepareStandby(nextIndex, cueIn)
+        if (remaining <= lockMs + PULSE_PREPARE_MS) prepareStandby(nextIndex, cueIn)
         // Handed over ahead of time: the stretcher works a sink's buffer ahead of what is heard,
         // so a map set at the trigger came in part way up its own ramp, as a jump.
         if (preparedStandbyIndex == nextIndex) bungeeOf(activeDeck).schedule = tempo
@@ -860,7 +850,7 @@ class YumaDualDeckPlayer private constructor(
             "Automix",
             "pulse pair=${plan.pairId} cuePulse=${plan.cuePulse} vocal=${plan.inVocal.mode} fill=${plan.fill?.level}",
         )
-        if (preparedStandbyIndex != nextIndex) prepareStandby(nextIndex, cueIn)
+        prepareStandby(nextIndex, cueIn)
 
         crossfadePlayRequested = outgoing.player.playWhenReady
         isCrossfading = true
@@ -1086,9 +1076,7 @@ class YumaDualDeckPlayer private constructor(
         )
 
         val cueInMs = plan.incomingStartMs.coerceAtLeast(0L)
-        if (preparedStandbyIndex != nextIndex) {
-            prepareStandby(nextIndex, cueInMs)
-        }
+        prepareStandby(nextIndex, cueInMs)
 
         crossfadePlayRequested = outgoing.player.playWhenReady
         isCrossfading = true
@@ -1279,10 +1267,15 @@ class YumaDualDeckPlayer private constructor(
     private fun cancelCrossfade() {
         crossfadeJob?.cancel()
         crossfadeJob = null
+        val wasCrossfading = isCrossfading
         isCrossfading = false
         for (b in listOf(bungeeA, bungeeB)) { b.schedule = null; b.trim = 1f }
 
         activeDeck.player.pauseAtEndOfMediaItems = false
+        // Parked at its end by that flag, which clears playWhenReady: played again, it moves on to
+        // the next song instead of the music stopping there.
+        val parked = activeDeck.player.run { !playWhenReady && duration > 0L && currentPosition >= duration - 300L }
+        if (wasCrossfading && crossfadePlayRequested && parked) activeDeck.player.playWhenReady = true
         applyRestingVolume()
         activeDeck.clearAutomation()
 
