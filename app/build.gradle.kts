@@ -290,14 +290,19 @@ val fetchBungee by tasks.registering {
         // git's own words kept and put in the failure. Inherited, they went to
         // a daemon's output that CI never shows, and a release failed on
         // "could not clone" with nothing to say which host refused. Tried a
-        // few times: the submodules come from three different hosts, and any
-        // one of them having a bad minute was a failed release.
+        // few times, and everything from GitHub: this tag names Bitbucket and
+        // GitLab for two submodules, and either having a bad minute was a
+        // failed build. These are the mirrors Bungee itself has moved to since;
+        // the commits are still the ones the tag pins.
         var output = ""
         repeat(tries) { attempt ->
             target.deleteRecursively()
             target.parentFile.mkdirs()
             val process = ProcessBuilder(
-                "git", "clone",
+                "git",
+                "-c", "url.https://github.com/bungee-audio-stretch/pffft.git.insteadOf=https://bitbucket.org/jpommier/pffft.git",
+                "-c", "url.https://github.com/eigenteam/eigen-git-mirror.insteadOf=https://gitlab.com/libeigen/eigen.git",
+                "clone",
                 "--depth", "1",
                 "--branch", tag,
                 "--recurse-submodules", "--shallow-submodules",
