@@ -13,6 +13,7 @@ import androidx.media3.common.C
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.audio.BaseAudioProcessor
 import androidx.media3.common.util.UnstableApi
+import moe.rukamori.archivetune.audiodsp.pulse.DeckMix
 import timber.log.Timber
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -40,21 +41,15 @@ class DjFilterAudioProcessor : BaseAudioProcessor() {
     var gain: Double = 1.0
 
     /**
-     * Virtual stem bus (Pulse automix): low/mid/high band gains plus a Mid/Side duck of the mid
-     * band's centre, where the lead vocal sits. Null = off. Gains ramp across each block.
+     * What this deck sounds like along its own track, by position in ms (Pulse automix). Read as the
+     * audio is worked on, half a second before it is heard, so it is always the right moment's.
+     * On top of the settings above; null = off.
      */
     @Volatile
-    var stems: moe.rukamori.archivetune.audiodsp.pulse.StemMix? = null
-
-    /** Sets the stem gains and maps the mix's filter cutoffs (0 = off) onto this filter. */
-    fun applyStems(m: moe.rukamori.archivetune.audiodsp.pulse.StemMix?) {
-        stems = m
-        lowPassCutoffHz = m?.lowPassHz?.takeIf { it > 0f }?.toDouble() ?: BYPASS_CUTOFF_HZ
-        highPassHz = m?.highPassHz?.takeIf { it > 0f }?.toDouble() ?: BYPASS_HIGH_PASS_HZ
-    }
+    var mix: ((Double) -> DeckMix)? = null
 
     val isBypassed: Boolean
-        get() = stems == null && lowPassCutoffHz >= BYPASS_CUTOFF_HZ &&
+        get() = mix == null && lowPassCutoffHz >= BYPASS_CUTOFF_HZ &&
             highPassHz <= BYPASS_HIGH_PASS_HZ &&
             abs(bassGainDb) < 0.01 &&
             abs(gain - 1.0) < 1e-4
@@ -64,7 +59,7 @@ class DjFilterAudioProcessor : BaseAudioProcessor() {
         highPassHz = BYPASS_HIGH_PASS_HZ
         bassGainDb = 0.0
         gain = 1.0
-        stems = null
+        mix = null
     }
 
     private var channelCount = 0
@@ -76,17 +71,15 @@ class DjFilterAudioProcessor : BaseAudioProcessor() {
     private val lowPassCoeff = DoubleArray(5)
     private val highPassCoeff = DoubleArray(5)
     private val shelfCoeff = DoubleArray(5)
-    // Stem bus: two cascaded Butterworth sections per edge (LR4) and the gains last applied.
-    private var bandState = Array(0) { DoubleArray(32) }
-    private val lowEdgeCoeff = DoubleArray(5)
-    private val highEdgeCoeff = DoubleArray(5)
-    private val lowEdgeHpCoeff = DoubleArray(5)
-    private val highEdgeLpCoeff = DoubleArray(5)
-    private val lastStem = FloatArray(4) { 1f }
-    private val frameIn = DoubleArray(8)
-    private val frameLow = DoubleArray(8)
-    private val frameMid = DoubleArray(8)
-    private val frameHigh = DoubleArray(8)
+    /** The level last applied; NaN with nothing to ramp from. */
+    private var lastLevel = Double.NaN
+    /** Whether the last block went through the low-pass and the high-pass. */
+    private var lowPassed = false
+    private var highPassed = false
+    /** Track frame the next input starts at. */
+    private var sourceFrame = 0L
+    private var echo = DoubleArray(0)
+    private var echoAt = 0
     private var bypassLogged = false
     private var cachedCutoffHz = -1.0
     private var cachedHighPassHz = -1.0
@@ -117,13 +110,6 @@ class DjFilterAudioProcessor : BaseAudioProcessor() {
         lowPassState = Array(channelCount) { DoubleArray(4) }
         highPassState = Array(channelCount) { DoubleArray(4) }
         shelfState = Array(channelCount) { DoubleArray(4) }
-        bandState = Array(channelCount) { DoubleArray(32) }
-        if (sampleRate > 0) {
-            computeLowPass(lowEdgeCoeff, STEM_LOW_HZ, BUTTERWORTH_Q)
-            computeHighPass(highEdgeCoeff, STEM_HIGH_HZ, BUTTERWORTH_Q)
-            computeHighPass(lowEdgeHpCoeff, STEM_LOW_HZ, BUTTERWORTH_Q)
-            computeLowPass(highEdgeLpCoeff, STEM_HIGH_HZ, BUTTERWORTH_Q)
-        }
         resetCoefficientTracking()
         bypassLogged = false
         return inputAudioFormat
@@ -150,68 +136,71 @@ class DjFilterAudioProcessor : BaseAudioProcessor() {
         if (frames == 0) return
         val output = replaceOutputBuffer(frames * bytesPerSample * channelCount)
         output.order(ByteOrder.nativeOrder())
-        // Coefficients are snapshotted once per block and the whole block runs on them, so a
-        // parameter can never change halfway through the samples it is filtering. Recomputing
-        // mid-block is what the reference avoids and what this loop used to do every 64 frames.
-        val cutoff = lowPassCutoffHz
-        val highPass = highPassHz
+        val mix = mix
+        var done = 0
+        while (done < frames) {
+            // A sweep moves within a packet too: a FLAC one is 0.1 s long.
+            val n = if (mix == null) frames - done else minOf(MIX_BLOCK, frames - done)
+            filter(inputBuffer, output, n, mix?.invoke((sourceFrame + n) * 1000.0 / sampleRate) ?: DeckMix.FULL)
+            sourceFrame += n
+            done += n
+        }
+        inputBuffer.position(inputBuffer.limit())
+        output.flip()
+    }
+
+    // Coefficients are snapshotted once per block and the whole block runs on them, so a
+    // parameter can never change halfway through the samples it is filtering.
+    private fun filter(input: ByteBuffer, output: ByteBuffer, frames: Int, m: DeckMix) {
+        val cutoff = if (m.lowPassHz > 0f) minOf(lowPassCutoffHz, m.lowPassHz.toDouble()) else lowPassCutoffHz
+        val highPass = maxOf(highPassHz, m.highPassHz.toDouble())
         val bassDb = bassGainDb
-        val level = gain
+        val level = gain * m.gain
+        val fresh = lastLevel.isNaN()
+        val from = if (fresh) level else lastLevel
+        lastLevel = level
         val filtering = cutoff < BYPASS_CUTOFF_HZ
         val highPassing = highPass > MIN_ACTIVE_HIGH_PASS_HZ
         val shelving = abs(bassDb) >= 0.01
-        val applyGain = abs(level - 1.0) >= 1e-4
+        val applyGain = abs(level - 1.0) >= 1e-4 || abs(from - 1.0) >= 1e-4
         if (filtering) refreshLowPass(cutoff)
         if (highPassing) refreshHighPass(highPass)
         if (shelving) refreshLowShelf(bassDb)
-        val stem = stems
-        val to = if (stem == null) floatArrayOf(1f, 1f, 1f, 1f) else floatArrayOf(stem.low, stem.mid, stem.high, stem.vocal)
-        if (lastStem[0].isNaN()) to.copyInto(lastStem)
-        val from = lastStem.copyOf()
-        val splitting = stem != null || from.any { abs(it - 1f) > 1e-4f }
-        val ch = channelCount.coerceAtMost(frameIn.size)
+        val echoing = m.echoMs > 0f
+        val size = (m.echoMs * sampleRate / 1000).toInt() * channelCount
+        if (echo.size != size) {
+            echo = DoubleArray(size)
+            echoAt = 0
+        }
+        // A filter comes in and goes out over a block: it shifts the phase, so a hard switch clicks.
+        val lowPassTo = if (filtering) 1.0 else 0.0
+        val lowPassFrom = if (fresh) lowPassTo else if (lowPassed) 1.0 else 0.0
+        val highPassTo = if (highPassing) 1.0 else 0.0
+        val highPassFrom = if (fresh) highPassTo else if (highPassed) 1.0 else 0.0
         for (frame in 0 until frames) {
+            val x = (frame + 1.0) / frames
+            val g = from + (level - from) * x
             for (channel in 0 until channelCount) {
-                val v = readSample(inputBuffer, encoding)
-                if (channel < ch) frameIn[channel] = v
-            }
-            if (splitting) {
-                val p = (frame + 1).toDouble() / frames
-                val gLow = from[0] + (to[0] - from[0]) * p
-                val gMid = from[1] + (to[1] - from[1]) * p
-                val gHigh = from[2] + (to[2] - from[2]) * p
-                val gVocal = from[3] + (to[3] - from[3]) * p
-                var centre = 0.0
-                for (c in 0 until ch) {
-                    val st = bandState[c]
-                    val x = frameIn[c]
-                    // Linkwitz-Riley 3-band: the bands sum to an allpass, so unity gains stay flat.
-                    val low = runBiquadAt(lowEdgeCoeff, st, 4, runBiquadAt(lowEdgeCoeff, st, 0, x))
-                    val rest = runBiquadAt(lowEdgeHpCoeff, st, 12, runBiquadAt(lowEdgeHpCoeff, st, 8, x))
-                    frameLow[c] = low
-                    frameHigh[c] = runBiquadAt(highEdgeCoeff, st, 20, runBiquadAt(highEdgeCoeff, st, 16, rest))
-                    frameMid[c] = runBiquadAt(highEdgeLpCoeff, st, 28, runBiquadAt(highEdgeLpCoeff, st, 24, rest))
-                    centre += frameMid[c]
+                var sample = readSample(input, encoding)
+                if (lowPassFrom + lowPassTo > 0) {
+                    sample += (runBiquad(lowPassCoeff, lowPassState[channel], sample) - sample) * (lowPassFrom + (lowPassTo - lowPassFrom) * x)
                 }
-                centre /= ch
-                // Mid/Side: only the centre of the mid band is ducked; Side (width, reverb) stays.
-                val duck = (1.0 - gVocal) * centre
-                for (c in 0 until ch) frameIn[c] = gLow * frameLow[c] + gMid * (frameMid[c] - duck) + gHigh * frameHigh[c]
-            }
-            for (channel in 0 until channelCount) {
-                var sample = if (channel < ch) frameIn[channel] else 0.0
-                if (filtering) {
-                    sample = runBiquad(lowPassCoeff, lowPassState[channel], sample)
+                if (highPassFrom + highPassTo > 0) {
+                    sample += (runBiquad(highPassCoeff, highPassState[channel], sample) - sample) * (highPassFrom + (highPassTo - highPassFrom) * x)
                 }
-                if (highPassing) sample = runBiquad(highPassCoeff, highPassState[channel], sample)
                 if (shelving) sample = runBiquad(shelfCoeff, shelfState[channel], sample)
-                if (applyGain) sample *= level
+                if (applyGain) sample *= g
+                if (echoing) {
+                    val wet = echo[echoAt]
+                    echo[echoAt] = sample * m.echoSend + wet * ECHO_FEEDBACK
+                    if (++echoAt == size) echoAt = 0
+                    sample += wet * m.echoLevel
+                }
                 writeSample(output, encoding, sample)
             }
         }
-        to.copyInto(lastStem)
-        inputBuffer.position(inputBuffer.limit())
-        output.flip()
+        lowPassed = filtering
+        highPassed = highPassing
     }
 
     private fun readSample(buffer: ByteBuffer, sampleEncoding: Int): Double = when (sampleEncoding) {
@@ -254,13 +243,18 @@ class DjFilterAudioProcessor : BaseAudioProcessor() {
         else -> 2
     }
 
+    override fun onFlush(streamMetadata: AudioProcessor.StreamMetadata) {
+        sourceFrame = streamMetadata.positionOffsetUs * sampleRate / 1_000_000L
+        onFlush()
+    }
+
     override fun onFlush() {
         resetDelayLines()
         resetCoefficientTracking()
     }
 
     // The automation stays: it is the engine's to clear. A stopped deck resets on the playback
-    // thread, some time later, and took the next mix's opening gains with it.
+    // thread, some time later, and took the next mix's settings with it.
     override fun onReset() {
         resetDelayLines()
         resetCoefficientTracking()
@@ -279,20 +273,9 @@ class DjFilterAudioProcessor : BaseAudioProcessor() {
         for (state in lowPassState) state.fill(0.0)
         for (state in highPassState) state.fill(0.0)
         for (state in shelfState) state.fill(0.0)
-        for (state in bandState) state.fill(0.0)
-        // Nothing to ramp from: the first block is at its gains already, not on its way down from full.
-        lastStem.fill(Float.NaN)
-    }
-
-    /** [runBiquad] on the four state slots starting at [o]. */
-    private fun runBiquadAt(coeff: DoubleArray, state: DoubleArray, o: Int, input: Double): Double {
-        val output = coeff[0] * input + coeff[1] * state[o] + coeff[2] * state[o + 1] -
-            coeff[3] * state[o + 2] - coeff[4] * state[o + 3]
-        state[o + 1] = state[o]
-        state[o] = input
-        state[o + 3] = state[o + 2]
-        state[o + 2] = output
-        return output
+        // Nothing to ramp from: the first block is at its level already, not on its way down from full.
+        lastLevel = Double.NaN
+        echo = DoubleArray(0)
     }
 
     private fun runBiquad(coeff: DoubleArray, state: DoubleArray, input: Double): Double {
@@ -367,8 +350,10 @@ class DjFilterAudioProcessor : BaseAudioProcessor() {
         const val SWEEP_TARGET_HZ = 1200.0
         const val FULL_CUT_DB = -24.0
         const val BASS_CROSSOVER_HZ = 200.0
-        const val STEM_LOW_HZ = 250.0
-        const val STEM_HIGH_HZ = 5000.0
+        /** Frames a mix's settings hold for. */
+        const val MIX_BLOCK = 512
+        /** What each repeat of the echo keeps of the one before. */
+        const val ECHO_FEEDBACK = 0.6
         // Mirror android.media.AudioFormat; these are compile-time constants absent from media3 C.
         private const val ENCODING_24BIT_PACKED = 21
         private const val ENCODING_32BIT = 22

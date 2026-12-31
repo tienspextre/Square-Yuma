@@ -456,7 +456,7 @@ class BungeeProcessorChain(
     private val bungee: BungeeAudioProcessor = BungeeAudioProcessor(),
     /** Run after the vocoder, at speed one: YouTube Music's resampling to its mixer. */
     private val after: Array<AudioProcessor> = emptyArray(),
-    /** Run first, on the song's own frames: the automix loop. */
+    /** Run first, on the song's own frames: the automix filter, which goes by the track position. */
     private val before: Array<AudioProcessor> = emptyArray(),
 ) : DefaultAudioSink.AudioProcessorChain {
 

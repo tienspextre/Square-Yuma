@@ -1,12 +1,9 @@
 package moe.rukamori.archivetune.audiodsp.pulse
 
-import moe.rukamori.archivetune.audiodsp.Cue
 import moe.rukamori.archivetune.audiodsp.MixFeatures
 import moe.rukamori.archivetune.audiodsp.MixStyle
 import moe.rukamori.archivetune.audiodsp.MixStyles
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -16,175 +13,118 @@ class PulsePlannerTest {
     private fun env(len: Double, f: (Double) -> Double) =
         Envelope(listOf(Envelope.Seg(0.0, 0.05, DoubleArray((len / 0.05).toInt()) { f(it * 0.05) })))
 
-    /** A steady track: drums on every beat, singing where [sings] says. */
+    /** A steady track: a bar line every four beats from [first], drums on every beat, the rhythm in from [drop] on. */
     private fun side(
-        len: Double, bpm: Double, sings: (Double) -> Boolean,
-        outCues: List<Double> = emptyList(), inCues: List<Double> = emptyList(), drumShift: Double = 0.0,
-        key: String = "", firstBar: Int? = null, rms: (Double) -> Double = { -15.0 },
+        len: Double, bpm: Double, first: Double = 0.0, drop: Double = 0.0,
+        misread: (Int) -> Double = { 0.0 }, drums: (Int) -> Double = { 0.0 }, rms: (Double) -> Double = { -15.0 },
     ): PulsePlanner.Side {
-        val pulse = 60.0 / bpm
-        val beats = generateSequence(0.0) { it + pulse }.takeWhile { it < len }.toList().toDoubleArray()
+        val beat = 60.0 / bpm
+        val beats = generateSequence(first) { it + beat }.takeWhile { it < len }.toList()
         val mix = MixFeatures(
-            bpm = bpm, beatConfidence = 0.9, key = key, contentEnd = len,
-            downbeats = firstBar?.let { b -> beats.filterIndexed { i, _ -> i % 4 == b }.toDoubleArray() } ?: DoubleArray(0), phrases = DoubleArray(0),
-            curveT = DoubleArray(0), energy = DoubleArray(0), vocal = DoubleArray(0),
-            inCues = inCues.map { Cue(it, 0.8, "pickup") }, outCues = outCues.map { Cue(it, 0.9, "outro") },
-            coveredFrom = 0.0,
+            bpm = bpm, beatConfidence = 0.9, key = "", contentEnd = len,
+            downbeats = beats.filterIndexed { i, _ -> i % 4 == 0 }.mapIndexed { i, t -> t + misread(i) }.toDoubleArray(),
+            phrases = DoubleArray(0), curveT = DoubleArray(0), energy = DoubleArray(0), vocal = DoubleArray(0),
+            inCues = emptyList(), outCues = emptyList(), coveredFrom = 0.0,
         )
-        val p = PulseFeatures(
-            pulseSec = pulse, pulseConfidence = 0.9, pulseSubdivision = 1, beats = beats,
-            drumOnsets = beats.map { it + drumShift * pulse }.toDoubleArray(),
-            rmsDb = env(len, rms), rhythmDb = env(len) { -20.0 },
-            vocalDb = env(len) { if (sings(it)) -20.0 else -60.0 }, vocalFromModel = true,
+        val pulse = PulseFeatures(
+            drumOnsets = beats.mapIndexed { i, t -> t + drums(i) * beat }.toDoubleArray(),
+            rmsDb = env(len, rms), rhythmDb = env(len) { if (it < drop) -50.0 else -20.0 },
         )
-        return PulsePlanner.Side(mix, p, len)
+        return PulsePlanner.Side(mix, pulse, len)
     }
 
-    private val outgoing = side(200.0, 120.0, { it < 168.0 }, outCues = listOf(176.0))
+    private fun plan(out: PulsePlanner.Side, inc: PulsePlanner.Side) =
+        PulsePlanner.plan(out, inc, "p").let { v -> checkNotNull(v.plan) { v.reason ?: "" } }
 
     @Test
-    fun onlyTheOutgoingBendsItsTempo() {
-        val inc = side(240.0, 124.0, { it >= 40.0 }, inCues = listOf(16.0))
-        val plan = PulsePlanner.plan(outgoing, inc, "p")!!
-        assertTrue(plan.qa.reason ?: "", plan.beatmatched)
-        assertEquals(33, plan.outBeats.size)
-        assertEquals(16, plan.cuePulse)
-        // The incoming cue beat lands on pulse cuePulse, every one of the 33 beats pinned.
-        assertEquals(nearestBeatMs(inc, 16.0), plan.inBeats[plan.cuePulse], 1e-6)
-        val map = plan.outTempo!!
-        // Incoming beats stay where they are (its own tempo); from the cue the outgoing's are pinned onto them.
-        for (i in 16..32) assertEquals(plan.inBeats[i], map.targetAt(plan.outBeats[i]), 1e-6)
-        assertEquals(124.0 / 120.0, map.rateAt(plan.outBeats[20]), 1e-6)
-        // The outgoing keeps its own tempo until 3 s before the cue, then eases over.
-        val rampStart = map.sourceMs.first()
-        assertEquals(3000.0, plan.inBeats[16] - map.targetMs.first(), 1e-6)
-        assertEquals(3000.0, plan.outBeats[16] - rampStart, 100.0)
-        assertEquals(1.0, map.rateAt(rampStart - 1.0), 1e-9)
-        assertTrue(map.rateAt(rampStart + 1.0) < 1.01)
-        // Past the lock it holds the incoming's tempo for the fill.
-        assertEquals(124.0 / 120.0, map.rateAt(plan.outBeats.last() + 5000.0), 1e-6)
-        assertEquals(plan.inBeats.last() + 6480.0, plan.tailEndMs, 1e-6)
-        assertEquals(VocalMode.TWO_STAGE, plan.inVocal.mode)
-        assertEquals(40_000.0, plan.inVocal.lineStartMs, 50.0) // one 50 ms frame
-        assertNotNull(plan.fill)
-        assertTrue(plan.fill!!.level in PulsePlanner.MIN_FILL..PulsePlanner.MAX_FILL)
-    }
-
-    @Test
-    fun waitsForTheOutgoingLineToEnd() {
-        val out = side(200.0, 120.0, { it < 180.0 }, outCues = listOf(176.0))
-        val plan = PulsePlanner.plan(out, side(240.0, 120.0, { false }, inCues = listOf(16.0)), "p")!!
-        // First quiet beat at 180 s, then POST_VOCAL_HANDOFF_PULSES.
-        assertEquals(182_000.0, plan.outBeats.last(), 1e-6)
-        assertEquals(28, plan.cuePulse)
-        assertEquals(VocalMode.NONE, plan.inVocal.mode)
-    }
-
-    @Test
-    fun singerOnTheCueEntersInSync() {
-        val plan = PulsePlanner.plan(outgoing, side(240.0, 120.0, { it >= 16.0 }, inCues = listOf(16.0)), "p")!!
-        assertEquals(VocalMode.CUE_SYNC, plan.inVocal.mode)
-        assertEquals(16_000.0, plan.inVocal.lineStartMs, 1.0)
-        assertNull("no fill under a cue-sync entry", plan.fill)
-    }
-
-    @Test
-    fun offGridDrumsRejectTheBeatmatch() {
-        val inc = side(240.0, 120.0, { false }, inCues = listOf(16.0), drumShift = 0.4)
-        val plan = PulsePlanner.plan(outgoing, inc, "p")!!
-        assertFalse(plan.beatmatched)
-        assertNull(plan.outTempo)
-        val report = PulsePlanner.report(plan, "a", "b")
-        assertTrue(report.getJSONObject("qa").getString("reason").contains("incoming"))
-    }
-
-    @Test
-    fun incomingBassWaitsForTheCue() {
-        val plan = PulsePlanner.plan(outgoing, side(240.0, 120.0, { false }, inCues = listOf(16.0)), "p")!!
-        val cue = MixAutomation.cueBar(plan)
-        assertEquals(0f, MixAutomation.incoming(plan, cue - 0.1, 0.0).low, 1e-6f)
-        assertEquals(1f, MixAutomation.incoming(plan, cue + 0.6, 0.0).low, 1e-6f)
-        assertEquals(1f, MixAutomation.outgoing(plan, 0.0, 0.0).low, 1e-6f)
-        assertEquals(0f, MixAutomation.outgoing(plan, cue + 0.6, 0.0).low, 1e-6f)
-        assertTrue(plan.loudnessDb.all { it in PulsePlanner.LOUDNESS_MIN_DB..PulsePlanner.LOUDNESS_MAX_DB })
-    }
-
-    @Test
-    fun nothingOfTheIncomingBeforeTheTempoBends() {
-        val plan = PulsePlanner.plan(outgoing, side(240.0, 124.0, { false }, inCues = listOf(16.0)), "p")!!
-        val entry = MixAutomation.entryBar(plan)
-        assertEquals(3000.0, (MixAutomation.cueBar(plan) - entry) * 4 * 500.0, 100.0)
-        val before = MixAutomation.incoming(plan, entry, 0.0)
-        assertEquals(0f, before.low + before.mid + before.high, 1e-6f)
-        assertEquals(1f, MixAutomation.incoming(plan, MixAutomation.cueBar(plan), 0.0).mid, 1e-6f)
-        assertEquals(StemMix.FULL, MixAutomation.outgoing(plan, entry, 0.0))
-        for (i in 0..(entry * 4).toInt()) assertEquals(0.0, plan.loudnessDb[i], 0.0)
-        assertTrue(plan.loudnessDb.drop((entry * 4).toInt() + 1).any { it != 0.0 })
-    }
-
-    @Test
-    fun incomingBodyIsNeverHollowedOut() {
-        val plan = PulsePlanner.plan(outgoing, side(240.0, 120.0, { false }, inCues = listOf(16.0)), "p")!!
-        for (bars in listOf(0.0, MixAutomation.cueBar(plan), MixAutomation.LOCK_BARS))
-            assertTrue(MixAutomation.incoming(plan, bars, 0.0).vocal >= MixAutomation.VOCAL_DUCK_FLOOR)
-        assertEquals(1f, MixAutomation.incoming(plan, MixAutomation.LOCK_BARS + 1, 0.0).vocal, 1e-6f)
-    }
-
-    @Test
-    fun bothSongsAreOnABarAtTheCue() {
-        for (lineEnds in 152..164) for (bar in 0..3) {
-            // The line ends within the 32 pulses the planner waits, on any beat; the incoming cue is off its bar by one or two.
-            val out = side(200.0, 120.0, { it < lineEnds - 0.25 }, outCues = listOf(150.0), firstBar = bar)
-            val inc = side(240.0, 124.0, { false }, inCues = listOf(16.0), firstBar = (bar + 1) % 4)
-            val plan = PulsePlanner.plan(out, inc, "p")!!
-            fun beat(s: PulsePlanner.Side, ms: Double) = PulsePlanner.nearest(s.pulse.beats, ms / 1000)
-            assertEquals(bar, beat(out, plan.outBeats[plan.cuePulse]) % 4)
-            assertEquals((bar + 1) % 4, beat(inc, plan.inBeats[plan.cuePulse]) % 4)
-            assertTrue(plan.cuePulse in PulsePlanner.CUE_PULSE..PulsePlanner.MAX_CUE_PULSE)
-            // Never before the line is over, never past the song's end.
-            assertTrue(plan.outBeats[plan.cuePulse] >= (lineEnds - 0.5) * 1000)
-            assertTrue(plan.outBeats.last() <= 200_000.0)
+    fun wholeBarsMeetBeatOnBeatAllTheWay() {
+        val p = plan(side(200.3, 120.0, first = 0.3), side(240.0, 126.0, first = 0.1, drop = 40.1))
+        assertEquals(BlendStyle.FILTER, p.style)
+        // The old song's last eight bars.
+        assertEquals(184_300.0, p.outStartMs, 1.0)
+        assertEquals(200_300.0, p.outEndMs, 1.0)
+        // Every beat of either is heard at the same moment as the other's.
+        for (i in 0..32) {
+            val o = p.outTempo.targetAt(p.outStartMs + i * 60_000 / 120.0)
+            val n = p.inTempo.targetAt(p.inStartMs + i * 60_000 / 126.0)
+            assertEquals("beat $i", o, n, 1.0)
         }
+        // The tempo glides from the one song's own to the other's, and each plays as recorded outside the blend.
+        assertEquals(1.0, p.outTempo.rateAt(p.outStartMs + 1), 0.001)
+        assertEquals(1.05, p.outTempo.rateAt(p.outEndMs - 1), 0.001)
+        assertEquals(1 / 1.05, p.inTempo.rateAt(p.inStartMs + 1), 0.001)
+        assertEquals(1.0, p.inTempo.rateAt(p.inEndMs - 1), 0.001)
+        assertEquals(1.0, p.outTempo.rateAt(p.outStartMs - 1), 0.0)
+        assertEquals(1.0, p.inTempo.rateAt(p.inEndMs + 1), 0.0)
     }
 
     @Test
-    fun halfAndDoubleTimeAreTheSameTempo() {
-        val none = { _: Double -> false }
-        for ((o, i, step) in listOf(Triple(128.0, 70.0, 0.5), Triple(62.0, 120.0, 2.0), Triple(120.0, 124.0, 1.0))) {
-            val inc = side(240.0, i, none, inCues = listOf(24.0))
-            val plan = PulsePlanner.plan(side(200.0, o, none, outCues = listOf(150.0)), inc, "p")!!
-            assertTrue("$o to $i: ${plan.qa.reason}", plan.beatmatched)
-            assertEquals(step * 60_000 / i, plan.inBeats[20] - plan.inBeats[19], 1e-6)
-            assertEquals(nearestBeatMs(inc, 24.0), plan.inBeats[plan.cuePulse], 1e-6)
+    fun theNewSongLandsOnItsDrumsAsTheOldOneGoes() {
+        val out = side(200.0, 120.0)
+        // In at 24 s: eight bars of run-up before it.
+        plan(out, side(240.0, 120.0, drop = 24.0)).let { assertEquals(8_000.0, it.inStartMs, 1.0); assertEquals(24_000.0, it.inEndMs, 1.0) }
+        // At 14 s there are seven bars: it starts at its opening. At 4 s there is hardly any run-up: on the cue itself.
+        assertEquals(0.0, plan(out, side(240.0, 120.0, drop = 14.0)).inStartMs, 1.0)
+        assertEquals(4_000.0, plan(out, side(240.0, 120.0, drop = 4.0)).inStartMs, 1.0)
+        // The last bar with sound in it, not the silence after.
+        assertEquals(190_000.0, plan(side(200.0, 120.0, rms = { if (it < 190) -15.0 else -80.0 }), out).outEndMs, 1.0)
+    }
+
+    @Test
+    fun theFurtherApartTheTemposTheLongerOrTheShorterTheBlend() {
+        val out = side(240.0, 120.0)
+        assertEquals(BlendStyle.FILTER, plan(out, side(240.0, 140.0)).style)
+        assertEquals(BlendStyle.LONG_FILTER, plan(out, side(240.0, 100.0)).style)
+        assertEquals(BlendStyle.ECHO, plan(out, side(240.0, 161.0)).style)
+        assertNull(PulsePlanner.plan(out, side(240.0, 165.0), "p").plan)
+        // Half and double time are the same tempo.
+        plan(out, side(240.0, 62.0)).let { assertEquals(BlendStyle.FILTER, it.style); assertEquals(62 / 60.0, it.ratio, 0.001) }
+        plan(side(240.0, 62.0), out).let { assertEquals(BlendStyle.FILTER, it.style); assertEquals(60 / 62.0, it.ratio, 0.001) }
+    }
+
+    @Test
+    fun aFewBarsReadWrongDoNotMoveTheBeat() {
+        val p = plan(side(200.0, 120.0, misread = { if (it % 4 == 1) 0.17 else if (it % 5 == 2) 0.5 else 0.0 }), side(240.0, 120.0))
+        assertEquals(200_000.0, p.outEndMs, 1.0)
+        assertEquals(184_000.0, p.outStartMs, 1.0)
+    }
+
+    @Test
+    fun withoutASteadyBeatThereIsNoBlend() {
+        val steady = side(240.0, 120.0)
+        val loose = side(240.0, 120.0, misread = { (it * 7 % 10) * 0.1 })
+        val rubato = side(240.0, 120.0, drums = { (it * 7 % 10) * 0.1 })
+        for (s in listOf(loose, rubato)) {
+            assertEquals("incoming: no steady beat", PulsePlanner.plan(steady, s, "p").reason)
+            assertEquals("outgoing: no steady beat", PulsePlanner.plan(s, steady, "p").reason)
         }
-        // Really different tempos stay rejected.
-        assertFalse(PulsePlanner.plan(side(200.0, 100.0, none, outCues = listOf(150.0)), side(240.0, 128.0, none, inCues = listOf(16.0)), "p")!!.beatmatched)
+        val report = PulsePlanner.report(PulsePlanner.plan(steady, loose, "p"), "p", "a", "b")
+        assertEquals("incoming: no steady beat", report.getString("reason"))
     }
 
     @Test
-    fun clashingKeysOverlapOnTheirDrumsOnly() {
-        fun plan(outKey: String, inKey: String) = PulsePlanner.plan(
-            side(200.0, 120.0, { false }, outCues = listOf(176.0), key = outKey),
-            side(240.0, 120.0, { false }, inCues = listOf(16.0), key = inKey), "p",
-        )!!
-        val clash = plan("C major", "F♯ major")
-        val cue = MixAutomation.cueBar(clash)
-        assertTrue(clash.beatmatched && clash.keyClash)
-        assertNull(clash.fill)
-        assertEquals(0f, MixAutomation.incoming(clash, cue - 0.5, 0.0).mid, 1e-6f)
-        assertEquals(1f, MixAutomation.incoming(clash, cue, 0.0).mid, 1e-6f)
-        assertEquals(0f, MixAutomation.outgoing(clash, cue + 1, 0.0).mid, 1e-6f)
-        for (fits in listOf(plan("C major", "G major"), plan("C major", "A minor"), plan("C major", ""))) {
-            assertFalse(fits.keyClash)
-            assertNotNull(fits.fill)
-            assertTrue(MixAutomation.incoming(fits, cue - 0.5, 0.0).mid > 0f)
+    fun oneSongGivesWayToTheOther() {
+        for (inBpm in listOf(126.0, 100.0, 161.0)) {
+            val p = plan(side(240.0, 120.0), side(240.0, inBpm))
+            fun out(x: Double) = MixAutomation.outgoing(p, p.outTempo.sourceAt(x * p.lengthMs))
+            fun inc(x: Double) = MixAutomation.incoming(p, p.inTempo.sourceAt(x * p.lengthMs))
+            val at = p.style.name
+            assertEquals(at, DeckMix.FULL, out(0.0))
+            assertEquals(at, 0f, inc(0.0).gain, 0f)
+            assertEquals(at, 0f, out(1.0).gain, 0f)
+            assertEquals(at, 0f, out(1.1).gain, 0f)
+            for (x in listOf(1.0, 1.1)) inc(x).let {
+                assertEquals(at, 1f, it.gain, 0f)
+                assertEquals(at, 0f, it.highPassHz, 1f)
+                assertTrue(at, it.lowPassHz == 0f || it.lowPassHz >= 19_999f)
+            }
         }
     }
 
     @Test
     fun aSongThatIsNotMixedPlaysToItsEnd() {
-        fun out(rms: (Double) -> Double) = side(200.0, 120.0, { false }, rms = rms).pulse
-        val inc = side(240.0, 100.0, { false }, rms = { if (it < 2.0) -90.0 else -15.0 }).pulse
+        fun out(rms: (Double) -> Double) = side(200.0, 120.0, rms = rms).pulse
+        val inc = side(240.0, 100.0, rms = { if (it < 2.0) -90.0 else -15.0 }).pulse
         // Fades from 190 s at 5 dB a second: under -30 dB at 193 s, inaudible from 198 s on.
         val faded = PulsePlanner.playOut(out { if (it < 190) -15.0 else -15.0 - (it - 190) * 5 }, 200.0, inc)
         assertEquals(MixStyle.PLAY_OUT, faded.style)
@@ -202,6 +142,4 @@ class PulsePlannerTest {
         // The new song opens as recorded, not faded in.
         assertEquals(1f, MixStyles.shape(MixStyle.PLAY_OUT, 0f, 0.5, 0.1, 0.0).second.gain, 0f)
     }
-
-    private fun nearestBeatMs(s: PulsePlanner.Side, t: Double) = s.pulse.beats[PulsePlanner.nearest(s.pulse.beats, t)] * 1000
 }

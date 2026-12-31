@@ -1,17 +1,15 @@
 package moe.rukamori.archivetune.audiodsp.pulse
 
-import kotlin.math.log10
+import kotlin.math.ceil
 import kotlin.math.max
 import org.json.JSONObject
 
-/** A frame curve made of windows (head, tail, model windows); NaN where nothing covers [t]. */
+/** A frame curve made of windows (head, tail); NaN where nothing covers [t]. */
 class Envelope(val segments: List<Seg>) {
-    class Seg(val t0: Double, val hop: Double, val v: DoubleArray) {
-        val end get() = t0 + hop * v.size
-    }
+    class Seg(val t0: Double, val hop: Double, val v: DoubleArray)
 
     fun at(t: Double): Double {
-        // Later segments win: the tail overrides the head's overlap, the model overrides DSP.
+        // Later segments win: the tail overrides the head's overlap.
         for (s in segments.asReversed()) {
             val i = ((t - s.t0) / s.hop).toInt()
             if (t >= s.t0 && i < s.v.size) return s.v[i]
@@ -27,7 +25,6 @@ class Envelope(val segments: List<Seg>) {
 
     companion object {
         const val HOP = 0.05
-        val EMPTY = Envelope(emptyList())
 
         fun parse(o: JSONObject?, shift: Double): Seg? {
             o ?: return null
@@ -38,86 +35,44 @@ class Envelope(val segments: List<Seg>) {
     }
 }
 
-/** The Pulse engine's per-track input, on the track clock (see docs/automix-pulse-rfc.md §3). */
-class PulseFeatures(
-    val pulseSec: Double,
-    val pulseConfidence: Double,
-    val pulseSubdivision: Int,
-    val beats: DoubleArray,
-    val drumOnsets: DoubleArray,
-    val rmsDb: Envelope,
-    val rhythmDb: Envelope,
-    val vocalDb: Envelope,
-    val vocalFromModel: Boolean,
-) {
-    val hasPulse get() = pulseSec > 0.0 && beats.size >= TRANSITION_PULSES + 1
-
+/** The Pulse engine's per-track input beside MixFeatures, on the track clock (see docs/automix-pulse-rfc.md §3). */
+class PulseFeatures(val drumOnsets: DoubleArray, val rmsDb: Envelope, val rhythmDb: Envelope) {
     companion object {
-        const val TRANSITION_PULSES = 32
-        const val PULSES_PER_BAR = 4
-        const val CUE_PULSE = 16
-
-        fun parse(headJson: String, tailJson: String = "", tailOffset: Double = 0.0, modelJson: String = ""): PulseFeatures? =
-            runCatching {
-                if (headJson.isBlank()) return null
-                val head = JSONObject(headJson)
-                val tail = tailJson.takeIf { it.isNotBlank() }?.let(::JSONObject)
-                fun nums(o: JSONObject, name: String, shift: Double) =
-                    o.optJSONArray(name)?.let { a -> DoubleArray(a.length()) { a.optDouble(it) + shift } } ?: DoubleArray(0)
-                // Head times up to where the tail starts, then the tail's own.
-                fun joined(name: String): DoubleArray {
-                    val h = nums(head, name, 0.0)
-                    tail ?: return h
-                    return h.filter { it < tailOffset }.toDoubleArray() + nums(tail, name, tailOffset)
-                }
-                fun env(name: String) = Envelope(listOfNotNull(Envelope.parse(head.optJSONObject(name), 0.0),
-                    tail?.let { Envelope.parse(it.optJSONObject(name), tailOffset) }))
-
-                val rms = env("rmsDb")
-                val dspVocal = env("vocalDb")
-                val model = modelVocal(modelJson, rms)
-                // Pulse from the ending: the outgoing side reads it most, and it is what the tail grid used.
-                val src = tail?.takeIf { it.optDouble("pulseInterval", 0.0) > 0.0 } ?: head
-                PulseFeatures(
-                    pulseSec = src.optDouble("pulseInterval", 0.0),
-                    pulseConfidence = src.optDouble("pulseConfidence", 0.0),
-                    pulseSubdivision = src.optInt("pulseSubdivision", 1).coerceIn(1, 4),
-                    beats = joined("beats"),
-                    drumOnsets = joined("drumOnsets"),
-                    rmsDb = rms,
-                    rhythmDb = env("rhythmDb"),
-                    vocalDb = Envelope(dspVocal.segments + model),
-                    vocalFromModel = model.isNotEmpty(),
-                )
-            }.getOrNull()
-
-        /** Model mask → vocal dB: mix RMS + 20·log10(mask), resampled onto 50 ms frames. */
-        private fun modelVocal(modelJson: String, rms: Envelope): List<Envelope.Seg> = runCatching {
-            if (modelJson.isBlank()) return emptyList()
-            val windows = JSONObject(modelJson).optJSONArray("vocal") ?: return emptyList()
-            (0 until windows.length()).mapNotNull { w ->
-                val win = windows.getJSONObject(w)
-                val start = win.optDouble("start")
-                val fps = win.optDouble("fps")
-                val v = win.optJSONArray("v") ?: return@mapNotNull null
-                if (fps <= 0.0 || v.length() == 0) return@mapNotNull null
-                val n = (v.length() / fps / Envelope.HOP).toInt()
-                Envelope.Seg(start, Envelope.HOP, DoubleArray(n) { i ->
-                    val t = start + i * Envelope.HOP
-                    val mask = v.optDouble((i * Envelope.HOP * fps).toInt().coerceAtMost(v.length() - 1), 0.0)
-                    val mix = rms.at(t)
-                    if (mix.isNaN()) Double.NaN else mix + 20 * log10(max(mask, 1e-3))
-                })
-            }
-        }.getOrDefault(emptyList())
+        fun parse(headJson: String, tailJson: String = "", tailOffset: Double = 0.0): PulseFeatures? = runCatching {
+            if (headJson.isBlank()) return null
+            val head = JSONObject(headJson)
+            val tail = tailJson.takeIf { it.isNotBlank() }?.let(::JSONObject)
+            fun onsets(o: JSONObject, shift: Double) =
+                o.optJSONArray("drumOnsets")?.let { a -> List(a.length()) { a.optDouble(it) + shift } }.orEmpty()
+            fun env(name: String) = Envelope(
+                listOfNotNull(Envelope.parse(head.optJSONObject(name), 0.0), Envelope.parse(tail?.optJSONObject(name), tailOffset)),
+            )
+            val h = onsets(head, 0.0)
+            PulseFeatures(
+                drumOnsets = (if (tail == null) h else h.filter { it < tailOffset } + onsets(tail, tailOffset)).toDoubleArray(),
+                rmsDb = env("rmsDb"),
+                rhythmDb = env("rhythmDb"),
+            )
+        }.getOrNull()
     }
+}
+
+/** A steady beat over one end of a song. [first] is a bar line, and every fourth [beat] from it is one. */
+class BeatGrid(val first: Double, val beat: Double) {
+    val bar get() = beat * BEATS_PER_BAR
+    fun bar(n: Int) = first + n * bar
+
+    /** The first bar line in the song. */
+    val opening get() = ceil(-first / bar - 0.02).toInt()
+
+    companion object { const val BEATS_PER_BAR = 4 }
 }
 
 /** A tempo map: source (track) ms → target (mix clock) ms, monotonic. Rate is d(source)/d(target). */
 class TempoMap(val sourceMs: DoubleArray, val targetMs: DoubleArray) {
     init { require(sourceMs.size == targetMs.size && sourceMs.size >= 2) }
 
-    /** Playback rate at [source] ms; 1.0 past the last point. */
+    /** Playback rate at [source] ms; 1.0 before the first point and past the last. */
     fun rateAt(source: Double): Double {
         if (source < sourceMs.first() || source >= sourceMs.last()) return 1.0
         var i = sourceMs.binarySearch(source)
@@ -139,48 +94,49 @@ class TempoMap(val sourceMs: DoubleArray, val targetMs: DoubleArray) {
     }
 }
 
-enum class VocalMode { CUE_SYNC, TWO_STAGE, NONE }
+/**
+ * How two songs are blended, after Apple Music AutoMix (its style number in brackets). [beats] of
+ * the old song it lasts, and [pivot], the share of it after which the new song is what one hears.
+ */
+enum class BlendStyle(val beats: Int, val pivot: Double) {
+    /** [8] The split between the two songs sweeps down from the top of the spectrum. */
+    FILTER(32, 0.75),
 
-/** Incoming vocal plan, incoming track ms. */
-data class VocalReveal(
-    val mode: VocalMode,
-    val fadeStartMs: Double = 0.0,
-    val lineStartMs: Double = 0.0,
-    val lineGain: Double = 1.0,
-    val tailMs: Double = 0.0,
-)
+    /** [12] The same over the middle half of twice the length: tempos further apart need the time. */
+    LONG_FILTER(64, 0.625),
 
-/** Outgoing fill: gain floor during the lock, kept past handoff until [endMs] (outgoing track ms). */
-data class Fill(val level: Double, val endMs: Double)
-
-data class GridQa(
-    val outP90Phase: Double,
-    val inP90Phase: Double,
-    val relativePhase: Double,
-    val rateOk: Boolean,
-    val reason: String?,
-) {
-    val passed get() = reason == null
+    /** [16] The old song is cut into its own echo, a beat long, and the new one opens up under it. */
+    ECHO(16, 0.3),
 }
 
-/** What the Pulse engine plays. Beats are track ms; bars run 0..8 over the 32-pulse lock. */
-data class PulsePlan(
-    val outBeats: DoubleArray,
-    val inBeats: DoubleArray,
-    val cuePulse: Int,
-    /** Outgoing track ms → incoming track ms; the incoming deck plays at its own tempo. */
-    val outTempo: TempoMap?,
-    /** Incoming track ms the tail (outgoing fill, vocal reveal) runs to. */
-    val tailEndMs: Double,
-    val outVocalFadeBars: Pair<Double, Double>,
-    val inVocal: VocalReveal,
-    val fill: Fill?,
-    /** Bars → dB correction, applied through deck volume. */
-    val loudnessBars: DoubleArray,
-    val loudnessDb: DoubleArray,
-    val beatmatched: Boolean,
-    /** The two keys fight: no more than the drums of both at once, and the old song gone a bar after the cue. */
-    val keyClash: Boolean,
-    val qa: GridQa,
+/**
+ * What the two decks play: [outStartMs]..[outEndMs] of the old song over [inStartMs]..[inEndMs] of
+ * the new one, both whole bars, so the beats meet all the way. The tempo they share glides from the
+ * old song's to the new one's, evenly over the blend.
+ */
+class PulsePlan(
+    val style: BlendStyle,
+    val outStartMs: Double,
+    val outEndMs: Double,
+    val inStartMs: Double,
+    val inEndMs: Double,
     val pairId: String,
-)
+) {
+    /** The speed the old song ends at; the new one starts at its inverse. */
+    val ratio = (outEndMs - outStartMs) / (inEndMs - inStartMs)
+    val lengthMs = (outEndMs - outStartMs) / ((1 + ratio) / 2)
+
+    /** Track ms → ms into the blend, for each song. */
+    val outTempo = glide(outStartMs, 1.0, ratio)
+    val inTempo = glide(inStartMs, 1 / ratio, 1.0)
+
+    private fun glide(from: Double, v0: Double, v1: Double): TempoMap {
+        val u = DoubleArray(GLIDE_STEPS + 1) { it / GLIDE_STEPS.toDouble() }
+        return TempoMap(
+            DoubleArray(u.size) { from + lengthMs * (v0 * u[it] + (v1 - v0) * u[it] * u[it] / 2) },
+            DoubleArray(u.size) { lengthMs * u[it] },
+        )
+    }
+
+    private companion object { const val GLIDE_STEPS = 128 }
+}

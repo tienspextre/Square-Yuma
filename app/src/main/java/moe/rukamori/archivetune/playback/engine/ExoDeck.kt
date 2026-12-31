@@ -84,7 +84,6 @@ class ExoDeck(
 
     override fun clearAutomation() {
         djFilter.clearAutomation()
-        djFilter.applyStems(null)
         lastLoggedQuarter = -1
     }
 }

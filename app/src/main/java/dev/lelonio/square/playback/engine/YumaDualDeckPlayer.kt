@@ -46,7 +46,6 @@ import moe.rukamori.archivetune.audiodsp.pulse.MixAutomation
 import moe.rukamori.archivetune.audiodsp.pulse.PulseFeatures
 import moe.rukamori.archivetune.audiodsp.pulse.PulsePlan
 import moe.rukamori.archivetune.audiodsp.pulse.PulsePlanner
-import moe.rukamori.archivetune.audiodsp.pulse.StemMix
 import moe.rukamori.archivetune.playback.smart.ReportStore
 import moe.rukamori.archivetune.audiodsp.PairPlanner
 import moe.rukamori.archivetune.audiodsp.TrackAnalysisResult
@@ -96,7 +95,7 @@ class YumaDualDeckPlayer private constructor(
     private var preparedStandbyIndex: Int = C.INDEX_UNSET
     private var preparedStandbyMediaId: String? = null
     private var preparedCueMs: Long = 0L
-    private var preparedOpening: StemMix? = null
+    private var preparedPlan: PulsePlan? = null
     private var isStandbyPrimed: Boolean = false
 
     private var lastTriggeredIndex: Int = C.INDEX_UNSET
@@ -206,10 +205,9 @@ class YumaDualDeckPlayer private constructor(
         private const val PULSE_PREPARE_MS = 8000L
         private const val START_LEAD_MS = 300.0
         private const val TAIL_MAX_MS = 40_000L
-        private const val TAIL_END_GUARD_MS = 80L
         private const val DEFAULT_TRACK_SEC = 240.0
         private const val ANALYSIS_VERSION = 5
-        private const val PULSE_VERSION = 2
+        private const val PULSE_VERSION = 3
 
         operator fun invoke(host: PlaybackHost): YumaDualDeckPlayer {
             val filterA = DjFilterAudioProcessor()
@@ -252,7 +250,7 @@ class YumaDualDeckPlayer private constructor(
                     // (speed/pitch sprang back to 1.0) and no DjFilter (automix lost its filter sweep).
                     .setEnableFloatOutput(false)
                     .setEnableAudioTrackPlaybackParams(false)
-                    .setAudioProcessorChain(BungeeProcessorChain(bungee, arrayOf(djFilter)))
+                    .setAudioProcessorChain(BungeeProcessorChain(bungee, before = arrayOf(djFilter)))
                     .build()
             }
 
@@ -513,25 +511,25 @@ class YumaDualDeckPlayer private constructor(
     }
 
     /**
-     * [opening] is the mix the song comes in with. A paused deck fills its sink all the same, half
-     * a second of it, through the filter: set only as the mix starts, that much was heard at full.
+     * [plan] is the blend the song comes in with. A paused deck fills its sink all the same, half a
+     * second of it, through the filter and the stretcher: they must know what to do with it by then.
      */
-    private fun prepareStandby(targetIndex: Int, cueInMs: Long, opening: StemMix? = null) {
+    private fun prepareStandby(targetIndex: Int, cueInMs: Long, plan: PulsePlan? = null) {
         val active = activeDeck.player
         val count = active.mediaItemCount
         if (targetIndex !in 0 until count) return
         val targetItem = runCatching { active.getMediaItemAt(targetIndex) }.getOrNull() ?: return
-        if (preparedStandbyIndex == targetIndex && preparedStandbyMediaId == targetItem.mediaId) {
-            if (cueInMs == preparedCueMs && opening == preparedOpening) return
-            // Seeked past the mix, or analysed since: the same song, from another point. A seek to
-            // where it already is does nothing, so for another opening alone it is set up afresh.
-            if (cueInMs != preparedCueMs) {
-                standbyDeck.djFilter.applyStems(opening)
-                standbyDeck.player.seekTo(targetIndex, cueInMs)
-                preparedCueMs = cueInMs
-                preparedOpening = opening
-                return
-            }
+        val sameSong = preparedStandbyIndex == targetIndex && preparedStandbyMediaId == targetItem.mediaId
+        if (sameSong && cueInMs == preparedCueMs && plan === preparedPlan) return
+        standbyDeck.djFilter.mix = plan?.let { p -> { ms -> MixAutomation.incoming(p, ms) } }
+        bungeeOf(standbyDeck).schedule = plan?.inTempo
+        preparedPlan = plan
+        // Seeked past the mix, or analysed since: the same song, from another point. A seek to
+        // where it already is does nothing, so for another blend alone it is set up afresh.
+        if (sameSong && cueInMs != preparedCueMs) {
+            standbyDeck.player.seekTo(targetIndex, cueInMs)
+            preparedCueMs = cueInMs
+            return
         }
 
         val queueItems = mutableListOf<MediaItem>()
@@ -547,7 +545,6 @@ class YumaDualDeckPlayer private constructor(
         // Shuffle is stored physically in the timeline order itself.
         standby.repeatMode = active.repeatMode
         standby.shuffleModeEnabled = false
-        standbyDeck.djFilter.applyStems(opening)
         standby.setMediaItems(queueItems, targetIndex, cueInMs)
         standby.pauseAtEndOfMediaItems = true
         standby.playbackParameters = userParams
@@ -556,7 +553,6 @@ class YumaDualDeckPlayer private constructor(
         preparedStandbyIndex = targetIndex
         preparedStandbyMediaId = targetItem.mediaId
         preparedCueMs = cueInMs
-        preparedOpening = opening
         isStandbyPrimed = false
     }
 
@@ -564,15 +560,16 @@ class YumaDualDeckPlayer private constructor(
         isStandbyPrimed = true
     }
 
-    /** Takes back a tempo map handed over for a mix that is not going to happen. */
-    private fun disarmTempo() {
+    /** Takes back what the active deck was told ahead of a mix that is not going to happen. */
+    private fun disarmPulse() {
         if (isCrossfading || pulseTail) return
-        for (b in listOf(bungeeA, bungeeB)) { b.schedule = null; b.trim = 1f }
+        activeDeck.djFilter.mix = null
+        bungeeOf(activeDeck).schedule = null
     }
 
     private fun releaseStandby() {
         endPulseTail()
-        disarmTempo()
+        disarmPulse()
         preparedStandbyIndex = C.INDEX_UNSET
         preparedStandbyMediaId = null
         isStandbyPrimed = false
@@ -582,6 +579,7 @@ class YumaDualDeckPlayer private constructor(
         standby.stop()
         standby.clearMediaItems()
         standbyDeck.clearAutomation()
+        bungeeOf(standbyDeck).schedule = null
     }
 
     private fun startScheduler() {
@@ -649,12 +647,12 @@ class YumaDualDeckPlayer private constructor(
                 val planned = if (automixEnabled && !AudioEffects.automixLegacy.value && outgoingAnalysis != null) {
                     pulsePlan(outgoingAnalysis, incomingAnalysis, currentTrackId, nextTrackId, duration, nextMediaItem)
                 } else null
-                val pulse = planned?.mix?.takeIf { currentPos <= it.outTempo!!.sourceMs.first() + 1000.0 }
+                val pulse = planned?.mix?.takeIf { currentPos <= it.outStartMs }
                 if (pulse != null) {
                     schedulePulse(pulse, nextIndex, nextMediaItem, outgoingAnalysis!!, incomingAnalysis!!, currentPos, currentTrackId)
                     continue
                 }
-                disarmTempo()
+                disarmPulse()
                 // Nothing to beat-match, or seeked past it: the song plays to its own end.
                 val pair = if (planned != null) planned.playOut else if (automixEnabled && outgoingAnalysis != null && incomingAnalysis != null) {
                     // Seeked past its exit: the one-sided planner re-anchors to where we are.
@@ -751,8 +749,8 @@ class YumaDualDeckPlayer private constructor(
 
     // ---- Pulse engine (docs/automix-pulse-rfc.md §6) ----
 
-    // After the 32-pulse lock the incoming deck is active; the outgoing one (standby) keeps
-    // playing as fill until the release and the vocal reveal are done.
+    // Past the blend's pivot the incoming deck is active; the outgoing one (standby) plays the
+    // rest of the blend out under it.
     private var pulseTail = false
 
     // From play to sound on this phone's output, measured off each mix for the next: the incoming
@@ -774,10 +772,10 @@ class YumaDualDeckPlayer private constructor(
         out: TrackAnalysisResult, inc: TrackAnalysisResult?, outId: String, incId: String, durationMs: Long, next: MediaItem,
     ): PulseCache {
         pulseCache?.let { if (it.out === out && it.inc === inc && it.durationMs == durationMs) return it }
-        val op = PulseFeatures.parse(out.rawJson, out.tailRawJson, out.tailOffset, out.modelJson)
-        val ip = inc?.let { PulseFeatures.parse(it.rawJson, modelJson = it.modelJson) }
+        val op = PulseFeatures.parse(out.rawJson, out.tailRawJson, out.tailOffset)
+        val ip = inc?.let { PulseFeatures.parse(it.rawJson) }
         val pairId = moe.rukamori.archivetune.playback.smart.PairCache.id(outId, incId, ANALYSIS_VERSION, PULSE_VERSION)
-        val plan = runCatching {
+        val verdict = runCatching {
             if (inc == null || op == null || ip == null) return@runCatching null
             val om = MixFeatures.parse(out.rawJson, out.tailRawJson, out.tailOffset, out.modelJson) ?: return@runCatching null
             val im = MixFeatures.parse(inc.rawJson, modelJson = inc.modelJson) ?: return@runCatching null
@@ -786,24 +784,21 @@ class YumaDualDeckPlayer private constructor(
         }.onFailure { android.util.Log.w("Automix", "pulse plan failed", it) }.getOrNull()
         val playOut = PulsePlanner.playOut(op, durationMs / 1000.0, ip)
         if (inc != null) {
-            val json = (plan?.let { PulsePlanner.report(it, outId, incId) }
-                ?: org.json.JSONObject().put("pairId", pairId).put("out", outId).put("in", incId).put("beatmatched", false))
+            val json = PulsePlanner.report(verdict ?: PulsePlanner.Verdict(null, "analysis unreadable"), pairId, outId, incId)
                 .put("playOut", org.json.JSONObject().put("atMs", playOut.triggerAtMs).put("overlapMs", playOut.durationMs).put("entryMs", playOut.incomingStartMs))
                 .toString()
             scope.launch(Dispatchers.IO) { reports.write("${System.currentTimeMillis()}-$pairId.json", json) }
         }
-        return PulseCache(out, inc, durationMs, plan?.takeIf { it.beatmatched }, playOut).also { pulseCache = it }
+        return PulseCache(out, inc, durationMs, verdict?.plan, playOut).also { pulseCache = it }
     }
 
     private suspend fun schedulePulse(
         plan: PulsePlan, nextIndex: Int, next: MediaItem,
         outA: TrackAnalysisResult, inA: TrackAnalysisResult, pos: Long, currentId: String,
     ) {
-        // The mix starts as the outgoing starts bending to the incoming's tempo, up to the cue.
-        val tempo = plan.outTempo ?: return
-        val trigger = (tempo.sourceMs.first() - START_LEAD_MS).roundToLong()
-        val lockMs = (plan.outBeats.last() - trigger).roundToLong()
-        val cueIn = tempo.targetMs.first().coerceAtLeast(0.0).roundToLong()
+        val trigger = (plan.outStartMs - START_LEAD_MS).roundToLong()
+        // Never before the blend: its tempo starts there.
+        val cueIn = kotlin.math.ceil(plan.inStartMs).toLong()
         AutomixStateHolder.update {
             it.copy(
                 isEnabled = true,
@@ -814,16 +809,20 @@ class YumaDualDeckPlayer private constructor(
                 nextTrackArtist = next.mediaMetadata.artist?.toString(),
                 nextTrackArtworkUrl = next.mediaMetadata.artworkUri?.toString(),
                 triggerAtMs = trigger,
-                durationMs = lockMs,
+                durationMs = plan.lengthMs.roundToLong(),
                 tier = TransitionTier.SMART_BEATMATCH,
                 isBassSwapped = true,
             )
         }
         val remaining = trigger - pos
-        if (remaining <= lockMs + PULSE_PREPARE_MS) prepareStandby(nextIndex, cueIn, openingMix(plan, cueIn))
-        // Handed over ahead of time: the stretcher works a sink's buffer ahead of what is heard,
-        // so a map set at the trigger came in part way up its own ramp, as a jump.
-        if (preparedStandbyIndex == nextIndex) bungeeOf(activeDeck).schedule = tempo
+        if (remaining <= PULSE_PREPARE_MS) {
+            prepareStandby(nextIndex, cueIn, plan)
+            // Handed over ahead of time: both work a sink's buffer ahead of what is heard, so set at
+            // the trigger they came in part way up their own ramps, as a jump. Until the blend's
+            // first beat they change nothing.
+            activeDeck.djFilter.mix = { ms -> MixAutomation.outgoing(plan, ms) }
+            bungeeOf(activeDeck).schedule = plan.outTempo
+        }
         if (remaining <= 0L) {
             startPulse(nextIndex, plan, cueIn)
         } else if (remaining <= 120L && preparedStandbyIndex == nextIndex) {
@@ -834,32 +833,6 @@ class YumaDualDeckPlayer private constructor(
         }
     }
 
-    /** Outgoing track ms → bars of the lock (0..8), along the analysed beats. */
-    private fun barsAt(plan: PulsePlan, outMs: Double): Double {
-        val b = plan.outBeats
-        if (outMs <= b.first()) return 0.0
-        if (outMs >= b.last()) return MixAutomation.LOCK_BARS
-        var i = b.binarySearch(outMs)
-        if (i < 0) i = -i - 2
-        val frac = (outMs - b[i]) / (b[i + 1] - b[i])
-        return (i + frac) / PulsePlanner.PULSES_PER_BAR
-    }
-
-    /** What the incoming song sounds like at its first moment, [cueIn] on its own clock. */
-    private fun openingMix(plan: PulsePlan, cueIn: Long): StemMix {
-        val at = plan.outTempo?.sourceAt(cueIn.toDouble()) ?: plan.outBeats.first()
-        return MixAutomation.incoming(plan, barsAt(plan, at), cueIn.toDouble())
-    }
-
-    private fun loudnessGain(plan: PulsePlan, bars: Double): Float {
-        val x = plan.loudnessBars
-        if (x.size < 2) return 1f
-        val i = (bars * PulsePlanner.PULSES_PER_BAR).toInt().coerceIn(0, x.size - 2)
-        val f = ((bars - x[i]) / (x[i + 1] - x[i])).coerceIn(0.0, 1.0)
-        val db = plan.loudnessDb[i] + (plan.loudnessDb[i + 1] - plan.loudnessDb[i]) * f
-        return Math.pow(10.0, db / 20.0).toFloat()
-    }
-
     private fun startPulse(nextIndex: Int, plan: PulsePlan, cueIn: Long) {
         if (isCrossfading) return
         val outgoing = activeDeck
@@ -868,9 +841,9 @@ class YumaDualDeckPlayer private constructor(
         lastTriggeredMediaId = outgoing.player.currentMediaItem?.mediaId
         android.util.Log.i(
             "Automix",
-            "pulse pair=${plan.pairId} cuePulse=${plan.cuePulse} vocal=${plan.inVocal.mode} fill=${plan.fill?.level}",
+            "pulse pair=${plan.pairId} ${plan.style} ${plan.lengthMs.roundToLong()}ms tempo=${plan.ratio}",
         )
-        prepareStandby(nextIndex, cueIn, openingMix(plan, cueIn))
+        prepareStandby(nextIndex, cueIn, plan)
 
         crossfadePlayRequested = outgoing.player.playWhenReady
         isCrossfading = true
@@ -881,17 +854,9 @@ class YumaDualDeckPlayer private constructor(
         outgoing.player.playbackParameters = userParams
         incoming.player.playbackParameters = userParams
         val outB = bungeeOf(outgoing)
-        val inB = bungeeOf(incoming)
-        // Only the outgoing song changes tempo; the incoming plays at its own.
-        val outMap = plan.outTempo ?: return cancelCrossfade()
-        inB.trim = 1f
-        inB.schedule = null
         outB.trim = 1f
-        outB.schedule = outMap
         outgoing.player.pauseAtEndOfMediaItems = true
         incoming.player.volume = incoming.baseVolume
-        val startAt = outMap.sourceAt(cueIn.toDouble())
-        val pulseMs = (plan.inBeats.last() - plan.inBeats.first()) / PulsePlanner.TRANSITION_PULSES
 
         crossfadeJob?.cancel()
         val job = scope.launch {
@@ -910,12 +875,26 @@ class YumaDualDeckPlayer private constructor(
                 it.copy(isCrossfading = true, crossfadeProgress = 0f, tier = TransitionTier.SMART_BEATMATCH, isBassSwapped = true)
             }
             val outId = outgoing.player.currentMediaItem?.mediaId
-            var started = false
             var lastNudge = 0L
-            var stallStart: Long? = null
             var maxDrift = 0.0
             var lagLearned = false
-            // LOCK: progress is the outgoing song's own position on its beats, never wall time.
+            // Drift: trimmed inside the stretcher, never through playbackParameters.
+            fun holdBeat(outPos: Double, inPos: Double) {
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (!incoming.player.isPlaying || !outgoing.player.isPlaying || now - lastNudge < NUDGE_EVERY_MS) return
+                lastNudge = now
+                // Incoming ahead: the outgoing catches up.
+                val err = plan.inTempo.targetAt(inPos) - plan.outTempo.targetAt(outPos)
+                maxDrift = maxOf(maxDrift, abs(err))
+                if (!lagLearned && abs(err) <= PHASE_GIVE_UP_MS) startLagMs = (startLagMs - err).coerceIn(0.0, START_LEAD_MS)
+                lagLearned = true
+                outB.trim = if (abs(err) < PHASE_TOLERANCE_MS || abs(err) > PHASE_GIVE_UP_MS) 1f
+                else (1.0 + err / NUDGE_HORIZON_MS).toFloat().coerceIn(1f - MAX_NUDGE, 1f + MAX_NUDGE)
+            }
+            // Up to the pivot, progress is the outgoing song's own position, never wall time. What
+            // each deck sounds like it knows by itself, from where it is in its song.
+            var started = false
+            var stallStart: Long? = null
             while (isActive) {
                 val now = android.os.SystemClock.elapsedRealtime()
                 if (outgoing.player.currentMediaItem?.mediaId != outId) return@launch cancelCrossfade()
@@ -927,7 +906,11 @@ class YumaDualDeckPlayer private constructor(
                 }
                 val outPos = outgoing.player.currentPosition.toDouble()
                 if (!started) {
-                    if (outPos >= startAt - startLagMs) {
+                    // Not loaded in time: off the beat there is no blend, and the old song plays on alone.
+                    if (outPos > plan.outStartMs + PHASE_GIVE_UP_MS) return@launch cancelCrossfade()
+                    // A deck starts on a whole packet, up to 0.1 s past where it was sent.
+                    val late = plan.inTempo.targetAt(incoming.player.currentPosition.toDouble())
+                    if (plan.outTempo.targetAt(outPos) >= late - startLagMs) {
                         incoming.player.playWhenReady = true
                         started = true
                         lastNudge = now
@@ -938,57 +921,22 @@ class YumaDualDeckPlayer private constructor(
                     if (p.playerError != null || p.playbackState == Player.STATE_ENDED) return@launch cancelCrossfade()
                     if (p.playbackState == Player.STATE_READY && p.isPlaying) stallStart = null
                     else if (now - (stallStart ?: now.also { stallStart = it }) >= READY_TIMEOUT_MS) return@launch cancelCrossfade()
+                    holdBeat(outPos, p.currentPosition.toDouble())
                 }
-                val bars = barsAt(plan, outPos)
-                val inPos = if (started) incoming.player.currentPosition.toDouble() else cueIn.toDouble()
-                outgoing.djFilter.applyStems(MixAutomation.outgoing(plan, bars, outPos))
-                if (started) incoming.djFilter.applyStems(MixAutomation.incoming(plan, bars, inPos))
-                val gain = loudnessGain(plan, bars)
-                outgoing.player.volume = (outgoing.baseVolume * gain).coerceIn(0f, 1f)
-                incoming.player.volume = (incoming.baseVolume * gain).coerceIn(0f, 1f)
-                AutomixStateHolder.update { it.copy(crossfadeProgress = (bars / MixAutomation.LOCK_BARS).toFloat()) }
-                // Drift: trimmed inside the stretcher, never through playbackParameters.
-                if (started && incoming.player.isPlaying && now - lastNudge >= NUDGE_EVERY_MS) {
-                    lastNudge = now
-                    // Incoming ahead: the outgoing catches up.
-                    val err = inPos - outMap.targetAt(outPos)
-                    maxDrift = maxOf(maxDrift, abs(err))
-                    if (!lagLearned && abs(err) <= PHASE_GIVE_UP_MS) startLagMs = (startLagMs - err).coerceIn(0.0, START_LEAD_MS)
-                    lagLearned = true
-                    outB.trim = if (abs(err) < PHASE_TOLERANCE_MS || abs(err) > PHASE_GIVE_UP_MS) 1f
-                    else (1.0 + err / NUDGE_HORIZON_MS).toFloat().coerceIn(1f - MAX_NUDGE, 1f + MAX_NUDGE)
-                }
-                if (started && outPos >= plan.outBeats.last()) break
+                val progress = plan.outTempo.targetAt(outPos) / plan.lengthMs
+                AutomixStateHolder.update { it.copy(crossfadeProgress = progress.toFloat().coerceIn(0f, 1f)) }
+                if (started && progress >= plan.style.pivot) break
                 delay(FRAME_MS)
             }
             if (!isActive) return@launch
 
             pulseHandoff(incoming, outgoing)
-            outB.trim = 1f
-            if (plan.fill == null) outB.schedule = null
-            // TAIL: vocal reveal, outgoing as fill at the incoming's tempo.
+            // The rest of the blend runs on the new song's position: the old one may reach its end first.
             val deadline = android.os.SystemClock.elapsedRealtime() + TAIL_MAX_MS
             while (isActive && pulseTail) {
                 val inPos = incoming.player.currentPosition.toDouble()
-                val outPos = outgoing.player.currentPosition.toDouble()
-                val bars = MixAutomation.LOCK_BARS + (inPos - plan.inBeats.last()) / (PulsePlanner.PULSES_PER_BAR * pulseMs)
-                val inMix = MixAutomation.incoming(plan, bars, inPos)
-                incoming.djFilter.applyStems(inMix)
-                val fill = plan.fill
-                // Parked at its end by pauseAtEndOfMediaItems counts as over too.
-                val outEnd = outgoing.player.duration.takeIf { it > 0 }?.minus(TAIL_END_GUARD_MS)?.toDouble() ?: Double.MAX_VALUE
-                val fillOn = fill != null && outPos < minOf(fill.endMs, outEnd) && outgoing.player.playbackState == Player.STATE_READY
-                if (fillOn) {
-                    outgoing.djFilter.applyStems(MixAutomation.outgoing(plan, bars, outPos))
-                } else if (outgoing.player.mediaItemCount > 0) {
-                    outgoing.player.volume = 0f
-                    outgoing.player.stop()
-                    outgoing.player.clearMediaItems()
-                }
-                val open = inMix.low >= 0.999f && inMix.mid >= 0.999f && inMix.high >= 0.999f && inMix.vocal >= 0.999f
-                if ((inPos >= plan.tailEndMs && !fillOn && open) ||
-                    android.os.SystemClock.elapsedRealtime() > deadline
-                ) break
+                if (inPos >= plan.inEndMs || android.os.SystemClock.elapsedRealtime() > deadline) break
+                holdBeat(outgoing.player.currentPosition.toDouble(), inPos)
                 delay(FRAME_MS)
             }
             if (!isActive) return@launch
@@ -1005,7 +953,7 @@ class YumaDualDeckPlayer private constructor(
         }
     }
 
-    /** End of the lock: UI, session and queue follow the incoming deck; the outgoing keeps playing. */
+    /** The pivot: UI, session and queue follow the incoming deck; the outgoing plays on under it. */
     private fun pulseHandoff(incoming: ExoDeck, outgoing: ExoDeck) {
         incoming.player.pauseAtEndOfMediaItems = false
         val attrs = outgoing.player.audioAttributes
@@ -1329,7 +1277,7 @@ class YumaDualDeckPlayer private constructor(
     override fun setPlayWhenReady(playWhenReady: Boolean) {
         if (!isCrossfading) {
             activeDeck.player.playWhenReady = playWhenReady
-            // The outgoing fill pauses and resumes with the song it sits under.
+            // The rest of the old song pauses and resumes with the new one.
             if (pulseTail) standbyDeck.player.playWhenReady = playWhenReady
             return
         }
@@ -1350,7 +1298,7 @@ class YumaDualDeckPlayer private constructor(
         lastTriggeredIndex = C.INDEX_UNSET
         lastTriggeredMediaId = null
         if (isCrossfading) cancelCrossfade()
-        disarmTempo()
+        disarmPulse()
         activeDeck.player.pauseAtEndOfMediaItems = false
     }
 
